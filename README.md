@@ -1183,6 +1183,37 @@ Remote run targets must be approved first. Build and read-only `list` queries
 do not need approval. Use an SSH config host alias when you need extra SSH
 options beyond the optional port in `HOST[:PORT]`.
 
+An inherited `DOCKER_HOST` can also select another daemon. Its images and
+home volumes may differ, so agents can require a new login and show different
+saved sessions. Workspace bind paths must exist on that daemon's host.
+Capsule warns about this when running or building with Docker. Unset
+`DOCKER_HOST` if it was left over from another project:
+
+```bash
+unset DOCKER_HOST
+capsule --runtime docker
+```
+
+The warning does not appear for explicit `--remote` targets or the Capsule's
+own Docker sockets, nor when `DOCKER_HOST` names the same endpoint as the
+Docker context in effect, such as `unix:///var/run/docker.sock` under the
+default context. Docker prefers `DOCKER_HOST` over `DOCKER_CONTEXT`, so
+setting a context does not silence it. Docker context selection applies again
+after unsetting `DOCKER_HOST`.
+
+If you set `DOCKER_HOST` on purpose, for example to a rootless Docker or
+podman socket, put the same value in `CAPSULE_EXPECTED_DOCKER_HOST`. The
+warning then stays quiet while `DOCKER_HOST` keeps exactly that value, and
+comes back if it points anywhere else:
+
+```bash
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+export CAPSULE_EXPECTED_DOCKER_HOST="$DOCKER_HOST"
+```
+
+`CAPSULE_NO_DOCKER_HOST_WARNING=1` turns the warning off entirely, including
+for a leftover value it would otherwise catch.
+
 ## 🔧 Configuration reference
 
 ### Command line options
@@ -1377,6 +1408,13 @@ empty value, `0`, `false`, `no`, or `off`.
 *   `DOCKER_HOST`: Docker daemon endpoint for `docker compose`.
 
     Default: Docker CLI default. `--remote` sets `ssh://HOST[:PORT]`.
+
+*   `CAPSULE_EXPECTED_DOCKER_HOST`: A `DOCKER_HOST` value set on purpose.
+    While `DOCKER_HOST` equals it exactly, Capsule does not warn that
+    `DOCKER_HOST` may select a different daemon.
+
+*   `CAPSULE_NO_DOCKER_HOST_WARNING`: Never warn about `DOCKER_HOST` when
+    set to a true value.
 
 *   `CAPSULE_DOCKER_SOCKET_SOURCE`: Daemon-visible socket source in Compose.
 

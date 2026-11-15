@@ -41,6 +41,7 @@ BUILD_MODE=""
 BUILD_MODE_FLAG=""
 BUILD_ONLY=0
 NO_CACHE=0
+NO_DOCKER_HOST_WARNING=0
 PRIVATE_HOME=0
 RUNTIME_ARGS=()
 RUNTIME_OPTS=()
@@ -332,6 +333,7 @@ initialize_runtime_state() {
   BUILD_MODE="none"
   BUILD_MODE_FLAG=""
   NO_CACHE=0
+  NO_DOCKER_HOST_WARNING=0
   PRIVATE_HOME=0
   RUNTIME_ARGS=()
   RUNTIME_OPTS=()
@@ -366,6 +368,9 @@ apply_build_option_env() {
   fi
   if env_flag_enabled CAPSULE_NO_CACHE; then
     NO_CACHE=1
+  fi
+  if env_flag_enabled CAPSULE_NO_DOCKER_HOST_WARNING; then
+    NO_DOCKER_HOST_WARNING=1
   fi
 }
 
@@ -403,6 +408,8 @@ Environment:
   CAPSULE_GID      Container user GID (auto-detected).
   DOCKER_GID       Docker socket GID (auto-detected).
   DOCKER_HOST      Docker daemon endpoint. --remote sets ssh://HOST[:PORT].
+  CAPSULE_EXPECTED_DOCKER_HOST  DOCKER_HOST value to accept without a warning.
+  CAPSULE_NO_DOCKER_HOST_WARNING  Never warn about DOCKER_HOST when true.
   CAPSULE_HOME_HOST_DIR  Host path used by --private-home.
   CAPSULE_HOST_PATH_MAP  Colon-separated container=host path prefixes.
   CAPSULE_BUILD    Enable --build when set to a true value.
@@ -1225,6 +1232,37 @@ resolve_runtime_backend() {
   RUNTIME_BACKEND="docker"
 }
 
+# Print the endpoint of the Docker context in effect when DOCKER_HOST is not
+# set, or nothing. With DOCKER_HOST set, Docker would report it instead.
+docker_context_endpoint() {
+  command -v docker >/dev/null 2>&1 || return 0
+  env -u DOCKER_HOST docker context inspect \
+    --format '{{(index .Endpoints "docker").Host}}' 2>/dev/null || true
+}
+
+# Warn when an inherited endpoint can silently select another Docker daemon.
+# Docker prefers DOCKER_HOST over DOCKER_CONTEXT, so a context does not hide
+# it. A private inner engine is pinned over any inherited endpoint, and an
+# endpoint equal to the context's, such as the default socket under the
+# default context, selects no other daemon. Users who set DOCKER_HOST on
+# purpose can name its value in CAPSULE_EXPECTED_DOCKER_HOST, which still
+# warns about a leftover pointing anywhere else, or turn the warning off with
+# CAPSULE_NO_DOCKER_HOST_WARNING.
+warn_docker_host_override() {
+  [[ -n "${DOCKER_HOST:-}" && -z "$REMOTE_HOST" ]] || return 0
+  [[ "$DOCKER_TARGET_SCOPE" != "local" ]] || return 0
+  [[ "$DOCKER_HOST" != "unix://${CAPSULE_HOST_SOCKET}" ]] || return 0
+  [[ "$NO_DOCKER_HOST_WARNING" -eq 0 ]] || return 0
+  [[ "$DOCKER_HOST" != "${CAPSULE_EXPECTED_DOCKER_HOST:-}" ]] || return 0
+  [[ "$DOCKER_HOST" != "$(docker_context_endpoint)" ]] || return 0
+
+  warn 'DOCKER_HOST is set; Docker may use a different daemon with different' \
+    'workspace paths, images, and home volumes (including agent logins and' \
+    'sessions). Unset DOCKER_HOST if unintended, or set' \
+    'CAPSULE_EXPECTED_DOCKER_HOST to the same value if deliberate; for' \
+    'remote runs, use --remote HOST:/absolute/workdir.'
+}
+
 # Return the image tag the podman backend builds and runs.
 podman_image_name() {
   printf '%s\n' "${CAPSULE_IMAGE:-$DEFAULT_PODMAN_IMAGE}"
@@ -2001,6 +2039,7 @@ main() {
   resolve_runtime_backend
   if [[ "$RUNTIME_BACKEND" == "docker" ]]; then
     configure_docker_target
+    warn_docker_host_override
   fi
   if [[ "$BUILD_ONLY" -ne 1 ]]; then
     initialize_capsule_config

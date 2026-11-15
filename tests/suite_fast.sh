@@ -69,6 +69,8 @@ unset DOCKER_GID
 unset DOCKER_CONFIG
 unset DOCKER_CONTEXT
 unset DOCKER_HOST
+unset CAPSULE_EXPECTED_DOCKER_HOST
+unset CAPSULE_NO_DOCKER_HOST_WARNING
 unset GITHUB_API_TOKEN
 unset CAPSULE_REQUIRE_HOST_DOCKER
 
@@ -115,7 +117,11 @@ make_mock_bin() {
 set -euo pipefail
 
 if [[ "${1:-}" == "context" ]] && [[ "${2:-}" == "inspect" ]]; then
-  if [[ -n "${MOCK_CONTEXT_HOST:-}" ]]; then
+  # Real Docker reports a set DOCKER_HOST as the context's endpoint.
+  if [[ -n "${MOCK_CONTEXT_FOLLOWS_DOCKER_HOST:-}" ]] &&
+    [[ -n "${DOCKER_HOST:-}" ]]; then
+    printf '%s\n' "$DOCKER_HOST"
+  elif [[ -n "${MOCK_CONTEXT_HOST:-}" ]]; then
     printf '%s\n' "$MOCK_CONTEXT_HOST"
   fi
   exit 0
@@ -3047,7 +3053,9 @@ test_nested_docker_uses_private_engine_paths() {
       CAPSULE_WORKDIR=/home/workspace/project/subdir \
       CAPSULE_HOST_WORKDIR=/outer/workspace \
       CAPSULE_HOST_SOCKET="$CASE_DIR/no-host-socket" \
-      run_capsule "$CASE_BIN" "$CASE_LOG" true
+      run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"
+    assert_file_not_contains "$CASE_ERR" 'DOCKER_HOST is set' \
+      "$kind does not warn about the endpoint Capsule pins itself"
     assert_equals /home/workspace/project/subdir \
       "$(value_from_log ENV_CAPSULE_HOST_WORKDIR "$CASE_LOG")" \
       "$kind uses launcher-visible workspace paths through Docker API"
@@ -3227,6 +3235,180 @@ test_nested_private_home_requires_host_visible_home_dir() {
     "nested private-home reports a clear host-path error"
 }
 
+test_inherited_docker_host_warns_without_changing_endpoint() {
+  local tdir="$TEST_TMPDIR/docker-host-warning"
+  local mock_bin="$tdir/bin"
+  local operation=""
+  local log_file=""
+  local err_file=""
+  local endpoint='tcp://user:synthetic-password@other-host:2375'
+  make_mock_bin "$mock_bin"
+
+  for operation in run build; do
+    log_file="$tdir/$operation.log"
+    err_file="$tdir/$operation.err"
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+      run_capsule "$mock_bin" "$log_file" "$operation" \
+      --runtime docker 2>"$err_file"
+
+    assert_file_contains "$err_file" \
+      'DOCKER_HOST is set; Docker may use a different daemon' \
+      "$operation warns about an inherited Docker endpoint"
+    assert_file_contains "$err_file" 'workspace paths, images, and home' \
+      "$operation explains the daemon's separate workspace and state"
+    assert_file_contains "$err_file" 'Unset DOCKER_HOST' \
+      "$operation explains how to clear an unintended endpoint"
+    assert_file_not_contains "$err_file" 'synthetic-password' \
+      "$operation keeps endpoint credentials out of the warning"
+    assert_equals "$endpoint" \
+      "$(value_from_log ENV_DOCKER_HOST "$log_file")" \
+      "$operation preserves the selected endpoint"
+    assert_equals 1 "$(grep -c 'DOCKER_HOST is set' "$err_file")" \
+      "$operation warns once"
+  done
+
+  # Docker prefers DOCKER_HOST over DOCKER_CONTEXT, so a context must not
+  # hide the endpoint that Compose actually uses.
+  log_file="$tdir/context.log"
+  err_file="$tdir/context.err"
+  DOCKER_HOST="$endpoint" DOCKER_CONTEXT='selected-context' DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "a Docker context does not hide an inherited endpoint that overrides it"
+
+  # The default socket still switches daemons under another context, and
+  # the context is read without DOCKER_HOST, which Docker would echo back.
+  err_file="$tdir/default-socket.err"
+  DOCKER_HOST='unix:///var/run/docker.sock' MOCK_CONTEXT_FOLLOWS_DOCKER_HOST=1 \
+    MOCK_CONTEXT_HOST='unix:///home/user/.docker/desktop/docker.sock' \
+    DOCKER_GID=1111 run_capsule "$mock_bin" "$tdir/default-socket.log" \
+    --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the default socket warns when another context is in effect"
+
+  # Warn before the workspace approval, which can stop the run.
+  err_file="$tdir/unapproved.err"
+  : >"$tdir/empty-config"
+  if DOCKER_HOST="$endpoint" DOCKER_GID=1111 PATH="$mock_bin:$PATH" \
+    MOCK_LOG="$tdir/unapproved.log" CAPSULE_CONFIG="$tdir/empty-config" \
+    CAPSULE_RUNTIME=docker "$SCRIPT_PATH" true </dev/null 2>"$err_file"; then
+    fail "an unapproved workspace stops the run"
+  fi
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the endpoint warning precedes the workspace approval prompt"
+}
+
+# The opt-outs silence only a deliberate endpoint: a leftover pointing
+# anywhere else, or a switch set to false, still warns.
+test_docker_host_warning_opt_outs_keep_leftovers_visible() {
+  local tdir="$TEST_TMPDIR/docker-host-opt-out"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local endpoint='tcp://other-host:2375'
+  make_mock_bin "$mock_bin"
+
+  CAPSULE_EXPECTED_DOCKER_HOST='unix:///run/user/1000/docker.sock' \
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "an endpoint other than the expected one still warns"
+  assert_file_contains "$err_file" \
+    'set CAPSULE_EXPECTED_DOCKER_HOST to the same value if deliberate' \
+    "the warning names the way to accept a deliberate endpoint"
+
+  CAPSULE_EXPECTED_DOCKER_HOST="${endpoint}/" \
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the expected endpoint must match DOCKER_HOST exactly"
+
+  CAPSULE_NO_DOCKER_HOST_WARNING=0 DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "a false CAPSULE_NO_DOCKER_HOST_WARNING keeps the warning"
+
+  : >"$log_file"
+  if CAPSULE_NO_DOCKER_HOST_WARNING=maybe DOCKER_HOST="$endpoint" \
+    DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --runtime docker true 2>"$err_file"; then
+    fail "an invalid CAPSULE_NO_DOCKER_HOST_WARNING is rejected"
+  else
+    pass "an invalid CAPSULE_NO_DOCKER_HOST_WARNING is rejected"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_NO_DOCKER_HOST_WARNING must be one of' \
+    "an invalid CAPSULE_NO_DOCKER_HOST_WARNING reports a clear error"
+  assert_file_not_contains "$log_file" 'ARGS=' \
+    "an invalid CAPSULE_NO_DOCKER_HOST_WARNING never reaches Compose"
+
+  : >"$log_file"
+  if CAPSULE_NO_DOCKER_HOST_WARNING=maybe DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true \
+    2>"$err_file"; then
+    fail "an invalid CAPSULE_NO_DOCKER_HOST_WARNING fails without DOCKER_HOST"
+  else
+    pass "an invalid CAPSULE_NO_DOCKER_HOST_WARNING fails without DOCKER_HOST"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_NO_DOCKER_HOST_WARNING must be one of' \
+    "the switch is checked on every run, like the other switches"
+}
+
+test_docker_host_warning_skips_expected_or_unused_endpoints() {
+  local tdir="$TEST_TMPDIR/docker-host-no-warning"
+  local mock_bin="$tdir/bin"
+  local scenario=""
+  local endpoint=""
+  local scope=""
+  local expected=""
+  local quiet=""
+  local context_host=""
+  local args=()
+  local log_file=""
+  local err_file=""
+  make_mock_bin "$mock_bin"
+
+  for scenario in empty nested private remote podman expected disabled \
+    context; do
+    endpoint='tcp://other-host:2375'
+    scope=""
+    expected=""
+    quiet=""
+    context_host=""
+    args=(--runtime docker)
+    case "$scenario" in
+      empty) endpoint="" ;;
+      nested) endpoint='unix:///var/lib/capsule/docker.sock' ;;
+      private)
+        endpoint="unix://$tdir/podman.sock"
+        scope=local
+        ;;
+      remote) args+=(--remote 'buildbox:/srv/project') ;;
+      podman) args=(--runtime podman) ;;
+      expected) expected="$endpoint" ;;
+      disabled) quiet=1 ;;
+      context)
+        endpoint='unix:///var/run/docker.sock'
+        context_host="$endpoint"
+        ;;
+    esac
+    log_file="$tdir/$scenario.log"
+    err_file="$tdir/$scenario.err"
+    CAPSULE_EXPECTED_DOCKER_HOST="$expected" \
+      CAPSULE_NO_DOCKER_HOST_WARNING="$quiet" \
+      DOCKER_HOST="$endpoint" MOCK_ENGINE_SCOPE="$scope" \
+      MOCK_CONTEXT_HOST="$context_host" MOCK_CONTEXT_FOLLOWS_DOCKER_HOST=1 \
+      MOCK_ENGINE_KIND=podman MOCK_ENGINE_ENDPOINT="$endpoint" \
+      DOCKER_GID=1111 CAPSULE_EXTRA_APPROVALS='ssh://buildbox/srv/project' \
+      run_capsule "$mock_bin" "$log_file" "${args[@]}" true \
+      2>"$err_file"
+
+    assert_file_not_contains "$err_file" 'DOCKER_HOST is set' \
+      "$scenario does not warn about an unused or expected endpoint"
+  done
+}
+
 test_linux_gid_autodetect_from_docker_host() {
   local tdir="$TEST_TMPDIR/linux-detect"
   local mock_bin="$tdir/bin"
@@ -3236,8 +3418,9 @@ test_linux_gid_autodetect_from_docker_host() {
   make_mock_bin "$mock_bin"
   : >"$sock_path"
 
+  # This endpoint warns by design; capture it to keep the suite output clean.
   DOCKER_GID="" DOCKER_HOST="unix://$sock_path" MOCK_STAT_GID=5678 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "5678" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "Linux path auto-detects DOCKER_GID from socket"
@@ -3254,7 +3437,7 @@ test_bad_docker_host_falls_back_to_context_socket() {
 
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" \
     MOCK_CONTEXT_HOST="unix://$sock_path" MOCK_STAT_GID=6789 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "6789" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "capsule ignores unusable DOCKER_HOST and falls back to context"
@@ -3271,7 +3454,7 @@ test_macos_staff_gid_override() {
 
   DOCKER_GID="" DOCKER_HOST="unix://$sock_path" MOCK_UNAME=Darwin \
     MOCK_STAT_GID=20 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "991" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "macOS staff gid auto-detect is remapped to 991"
@@ -3285,13 +3468,13 @@ test_default_gid_when_detection_fails() {
   make_mock_bin "$mock_bin"
 
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" MOCK_STAT_FAIL=1 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
   assert_equals "999" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "Linux default DOCKER_GID is 999 when detection fails"
 
   : >"$log_file"
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" MOCK_UNAME=Darwin \
-    MOCK_STAT_FAIL=1 run_capsule "$mock_bin" "$log_file" true
+    MOCK_STAT_FAIL=1 run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
   assert_equals "991" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "macOS default DOCKER_GID is 991 when detection fails"
 }
@@ -6513,7 +6696,8 @@ test_router_endpoint_contract() {
   else
     fail "endpoint inspection leaves the engine stopped"
   fi
-  run_router "$dir" capsule-docker endpoint --start >"$dir/endpoint"
+  run_router "$dir" capsule-docker endpoint --start >"$dir/endpoint" \
+    2>"$dir/endpoint.err"
   assert_file_contains "$dir/endpoint" "$dir/state/podman.sock" \
     "endpoint --start returns the socket it started"
   DOCKER_HOST=ssh://remote-host \
@@ -7587,6 +7771,9 @@ main() {
   test_private_engine_approvals
   test_nested_private_home_uses_host_visible_home_dir
   test_nested_private_home_requires_host_visible_home_dir
+  test_inherited_docker_host_warns_without_changing_endpoint
+  test_docker_host_warning_skips_expected_or_unused_endpoints
+  test_docker_host_warning_opt_outs_keep_leftovers_visible
   test_linux_gid_autodetect_from_docker_host
   test_bad_docker_host_falls_back_to_context_socket
   test_macos_staff_gid_override
