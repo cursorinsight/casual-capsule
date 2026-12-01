@@ -777,6 +777,14 @@ test_compose_contract() {
   assert_file_contains "$COMPOSE_PATH" \
     '${CAPSULE_HOME_MOUNT:-home:/home/user}' \
     "compose allows the home mount to be overridden"
+  # Compose warns on every run about an unset variable without a default.
+  # The shell always sets PWD.
+  if grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_PATH" | \
+    grep -vqxF '${PWD}'; then
+    fail "compose gives every interpolated variable a default"
+  else
+    pass "compose gives every interpolated variable a default"
+  fi
   assert_file_contains "$COMPOSE_PATH" \
     'privileged: true' \
     "compose permits nested rootless podman during repository tests"
