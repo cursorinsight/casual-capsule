@@ -635,11 +635,18 @@ parse_args() {
         shift
         ;;
       --publish)
-        if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
           die '--publish requires HOST[:CONTAINER] port parameter'
         fi
         RUNTIME_OPTS+=(--publish "$2")
         shift 2
+        ;;
+      --publish=*)
+        if [[ -z "${1#--publish=}" ]]; then
+          die '--publish requires HOST[:CONTAINER] port parameter'
+        fi
+        RUNTIME_OPTS+=(--publish "${1#--publish=}")
+        shift
         ;;
       -r|--remote)
         if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
@@ -653,11 +660,18 @@ parse_args() {
         shift
         ;;
       -v|--volume)
-        if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
           die '--volume requires HOST:CONTAINER mount volume spec'
         fi
         RUNTIME_OPTS+=(--volume "$2")
         shift 2
+        ;;
+      --volume=*)
+        if [[ -z "${1#--volume=}" ]]; then
+          die '--volume requires HOST:CONTAINER mount volume spec'
+        fi
+        RUNTIME_OPTS+=(--volume "${1#--volume=}")
+        shift
         ;;
       --runtime)
         if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then

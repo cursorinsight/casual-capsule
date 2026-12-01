@@ -1279,6 +1279,32 @@ test_publish_and_volume_flags_forward_to_runtime() {
     "publish and volume flags, including read-only mounts, reach compose run"
 }
 
+test_publish_and_volume_equals_forms_forward_to_runtime() {
+  local tdir="$TEST_TMPDIR/runtime-options-equals"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local expected_args=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --publish=8080:80 --publish 8443:443 \
+    --volume=/host/a=b:/data:ro --volume /host/config:/etc/config true
+
+  expected_args="compose -f $COMPOSE_PATH"
+  expected_args="$expected_args run --rm"
+  expected_args="$expected_args --publish 8080:80"
+  expected_args="$expected_args --publish 8443:443"
+  expected_args="$expected_args --volume /host/a=b:/data:ro"
+  expected_args="$expected_args --volume /host/config:/etc/config"
+  expected_args="$expected_args cli true"
+
+  assert_equals \
+    "$expected_args" \
+    "$(value_from_log ARGS "$log_file")" \
+    "--publish=SPEC and --volume=SPEC reach compose run as options"
+}
+
 test_publish_and_volume_env_forward_to_runtime() {
   local tdir="$TEST_TMPDIR/runtime-options-env"
   local mock_bin="$tdir/bin"
@@ -5054,6 +5080,39 @@ test_profile_option_rejects_empty_selector() {
     "empty profile option reports a clear error"
 }
 
+test_publish_and_volume_reject_empty_values() {
+  local tdir="$TEST_TMPDIR/empty-runtime-option"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local flag=""
+  local message=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for flag in --publish --volume -v --publish= --volume=; do
+    message='--volume requires HOST:CONTAINER mount volume spec'
+    if [[ "$flag" == --publish* ]]; then
+      message='--publish requires HOST[:CONTAINER] port parameter'
+    fi
+    set -- "$flag" ''
+    if [[ "$flag" == *= ]]; then
+      set -- "$flag"
+    fi
+    : >"$log_file"
+    if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+      "$@" true 2>"$err_file"; then
+      fail "an empty $flag value is rejected"
+    else
+      pass "an empty $flag value is rejected"
+    fi
+    assert_file_contains "$err_file" "$message" \
+      "an empty $flag value reports a clear error"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "an empty $flag value never reaches Compose"
+  done
+}
+
 test_podman_profile_runtime_settings() {
   local tdir="$TEST_TMPDIR/podman-profile"
   local profile_dir="$tdir/profile"
@@ -7875,6 +7934,7 @@ main() {
   test_no_cache_flag_applies_to_build_only
   test_double_dash_keeps_runtime_flags
   test_publish_and_volume_flags_forward_to_runtime
+  test_publish_and_volume_equals_forms_forward_to_runtime
   test_publish_and_volume_env_forward_to_runtime
   test_flag_environment_equivalents
   test_empty_optional_arrays_use_nounset_safe_expansion
@@ -7982,6 +8042,7 @@ main() {
   test_profile_rejects_unsupported_toml
   test_profiles_conflict_with_custom_compose
   test_profile_option_rejects_empty_selector
+  test_publish_and_volume_reject_empty_values
   test_podman_backend_runs_container_with_keep_id
   test_podman_preserves_piped_stdin
   test_podman_profile_runtime_settings

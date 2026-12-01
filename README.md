@@ -1236,6 +1236,9 @@ Omitting the subcommand selects `run` for backward compatibility. Use an
 explicit `run` when the container command has the same name as a Capsule
 subcommand, for example `capsule run build`.
 
+Every long option that takes a value also accepts it after an equals sign,
+for example `--publish=8080:80`.
+
 Run options:
 
 *   `-b`, `--build`: Build the base image and configured profile or legacy
