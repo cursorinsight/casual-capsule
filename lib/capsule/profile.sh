@@ -1033,6 +1033,8 @@ write_profile_environment() {
   local escaped=""
   local quote="'"
   local escaped_quote="\\'"
+  local backslash="\\"
+  local char=""
 
   if [[ -z "$PROFILE_ENV_FILE" ]]; then
     initialize_profile_environment
@@ -1044,6 +1046,25 @@ write_profile_environment() {
     (
       set +x
       printf '%s=%s\n' "$target" "$value" >>"$PROFILE_ENV_FILE"
+    )
+    return
+  fi
+
+  # Compose reads a backslash before a single quote as an escape, so these
+  # values use double quotes. A loop avoids replacement-string differences
+  # between Bash versions.
+  if [[ "$value" == *"$backslash" || "$value" == *"$backslash$quote"* ]]; then
+    while [[ -n "$value" ]]; do
+      char="${value:0:1}"
+      value="${value:1}"
+      case "$char" in
+        "\\"|'"'|'$') escaped+="\\$char" ;;
+        *) escaped+="$char" ;;
+      esac
+    done
+    (
+      set +x
+      printf '%s="%s"\n' "$target" "$escaped" >>"$PROFILE_ENV_FILE"
     )
     return
   fi

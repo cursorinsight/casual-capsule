@@ -3560,6 +3560,36 @@ test_default_gid_when_detection_fails() {
     "macOS default DOCKER_GID is 991 when detection fails"
 }
 
+# Compose reads a backslash before a single quote as an escape, so these
+# values need its double-quoted form instead.
+test_profile_environment_keeps_backslashes_before_quotes() {
+  local tdir="$TEST_TMPDIR/profile-env-backslash"
+  local profile_dir="$tdir/profile"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  mkdir -p "$profile_dir"
+  make_mock_bin "$mock_bin"
+
+  cat >"$profile_dir/capsule.toml" <<'EOF'
+version = 1
+name = "backslash-test"
+
+[env]
+TRAILING_BACKSLASH = 'C:\dir\'
+ESCAPED_QUOTE = "${SOURCE_ESCAPED_QUOTE}"
+EOF
+
+  SOURCE_ESCAPED_QUOTE=$'it\\\'s "q" $x' DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --profile "$profile_dir" true
+
+  assert_file_contains "$log_file" \
+    'PROFILE_ENV_ENTRY=TRAILING_BACKSLASH="C:\\dir\\"' \
+    "Docker environment keeps a trailing backslash"
+  assert_file_contains "$log_file" \
+    $'PROFILE_ENV_ENTRY=ESCAPED_QUOTE="it\\\\\'s \\"q\\" \\$x"' \
+    "Docker environment keeps a backslash before an apostrophe"
+}
+
 test_profile_runtime_settings() {
   local tdir="$TEST_TMPDIR/profile-runtime"
   local profile_dir="$tdir/profile"
@@ -7868,6 +7898,7 @@ main() {
   test_macos_staff_gid_override
   test_default_gid_when_detection_fails
   test_profile_runtime_settings
+  test_profile_environment_keeps_backslashes_before_quotes
   test_profile_honors_compose_project_name
   test_docker_profile_preserves_piped_stdin
   test_docker_runtime_forwards_signals
