@@ -851,9 +851,11 @@ run_remote_ssh() {
     ssh_args=(-p "$REMOTE_SSH_PORT")
   fi
 
+  # Keep ssh off stdin: it would drain input meant for the Capsule, or the
+  # rows a caller is still reading.
   # shellcheck disable=SC2029
   ssh "${ssh_args[@]+${ssh_args[@]}}" \
-    "$REMOTE_SSH_DEST" "$remote_cmd" 2>/dev/null || true
+    "$REMOTE_SSH_DEST" "$remote_cmd" </dev/null 2>/dev/null || true
 }
 
 # Detect the Docker socket GID on the remote host.

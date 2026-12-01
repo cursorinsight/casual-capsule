@@ -2400,6 +2400,53 @@ test_remote_flag_autodetects_docker_gid_over_ssh() {
     "remote gid detection inspects the remote Docker socket"
 }
 
+# Replace the SSH stub with one that drains stdin, as the real client does.
+make_stdin_draining_ssh() {
+  local mock_bin="$1"
+
+  cat >"$mock_bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'SSH_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+cat >/dev/null
+printf '%s\n' "${MOCK_SSH_OUTPUT:-}"
+EOF
+  chmod +x "$mock_bin/ssh"
+}
+
+test_remote_ssh_lookups_leave_stdin_alone() {
+  local tdir="$TEST_TMPDIR/remote-ssh-stdin"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local out_file="$tdir/out"
+  local docker_ps=$'first-id\tfirst-capsule\t3 days\timage:r\tUp\t\n'
+  docker_ps+=$'second-id\tsecond-capsule\t2 days\timage:r\tUp\t'
+  local docker_inspect=$'CAPSULE_HOST_WORKDIR=/remote/project\n'
+  docker_inspect+='CAPSULE_UID=2000'
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+  make_stdin_draining_ssh "$mock_bin"
+
+  printf 'capsule remote payload\n' |
+    DOCKER_GID="" CAPSULE_EXTRA_APPROVALS="ssh://builder/srv/work" \
+      MOCK_SSH_OUTPUT=7654 MOCK_DOCKER_STDIN_FILE="$tdir/stdin" \
+      run_capsule "$mock_bin" "$log_file" --remote builder:/srv/work cat
+  assert_equals "7654" \
+    "$(value_from_log ENV_DOCKER_GID "$log_file")" \
+    "remote gid detection still reads the SSH answer"
+  assert_file_contains "$tdir/stdin" 'capsule remote payload' \
+    "remote SSH lookups leave piped stdin for the Capsule"
+
+  CAPSULE_RUNTIME=auto MOCK_DOCKER_PS="$docker_ps" \
+    MOCK_DOCKER_INSPECT="$docker_inspect" MOCK_SSH_OUTPUT=remote-user \
+    run_capsule "$mock_bin" "$log_file" \
+    list --remote builder >"$out_file"
+  assert_file_contains "$out_file" 'first-capsule' \
+    "remote list keeps the first Capsule"
+  assert_file_contains "$out_file" 'second-capsule' \
+    "remote list keeps rows after an SSH user lookup"
+}
+
 test_remote_private_home_uses_remote_user_home() {
   local tdir="$TEST_TMPDIR/remote-private-home"
   local mock_bin="$tdir/bin"
@@ -7740,6 +7787,7 @@ main() {
   test_remote_flag_builds_and_runs_over_ssh
   test_remote_flag_accepts_host_port_syntax
   test_remote_flag_autodetects_docker_gid_over_ssh
+  test_remote_ssh_lookups_leave_stdin_alone
   test_remote_private_home_uses_remote_user_home
   test_plain_runtime_without_args
   test_custom_compose_runtime_uses_merged_config
