@@ -193,6 +193,10 @@ initialize_workdir_state() {
   # shellcheck disable=SC2034
   OUTER_CAPSULE_WORKDIR="$original_host_workdir"
   export CAPSULE_WORKDIR="${CAPSULE_WORKDIR:-$(pwd -P)}"
+  # Compose resolves a relative bind source from its own file, not the cwd.
+  if [[ "$CAPSULE_WORKDIR" != /* ]]; then
+    die "CAPSULE_WORKDIR must be an absolute path: $CAPSULE_WORKDIR"
+  fi
   LOCAL_APPROVAL_PATH="$CAPSULE_WORKDIR"
   IN_NESTED_CAPSULE=0
 

@@ -1449,7 +1449,7 @@ empty value, `0`, `false`, `no`, or `off`.
     Default: empty. Each non-empty entry is passed before command-line
     `--volume` options.
 
-*   `CAPSULE_WORKDIR`: Workspace directory.
+*   `CAPSULE_WORKDIR`: Workspace directory. It must be an absolute path.
 
     Default: current working directory.
 

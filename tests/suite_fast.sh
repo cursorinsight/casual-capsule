@@ -3100,6 +3100,29 @@ test_nested_capsule_uses_host_workdir() {
     "nested capsule forwards host-visible nested workdir"
 }
 
+test_relative_workdir_is_rejected() {
+  local tdir="$TEST_TMPDIR/relative-workdir"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+  : >"$log_file"
+
+  # Compose would resolve the source from compose.yml, not from the cwd.
+  if DOCKER_GID=1111 CAPSULE_WORKDIR=../project \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file"; then
+    fail "a relative CAPSULE_WORKDIR is rejected"
+  else
+    pass "a relative CAPSULE_WORKDIR is rejected"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_WORKDIR must be an absolute path: ../project' \
+    "the relative workdir error names the value"
+  assert_file_not_contains "$log_file" 'ARGS=' \
+    "a relative workdir never reaches Compose"
+}
+
 test_nested_docker_uses_private_engine_paths() {
   local kind=""
   setup_mock_case nested-private-engine
@@ -7829,6 +7852,7 @@ main() {
   test_host_path_map_uses_first_match
   test_host_path_map_uses_mapped_allowlist_entry
   test_nested_capsule_uses_host_workdir
+  test_relative_workdir_is_rejected
   test_nested_docker_uses_private_engine_paths
   test_private_engine_profile_paths
   test_profile_workspace_paths_use_selected_engine
