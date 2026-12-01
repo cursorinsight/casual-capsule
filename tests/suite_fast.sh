@@ -580,6 +580,27 @@ test_command_layout() {
   fi
 }
 
+# Verify capsule.sh finds bin/capsule when started through symlinks.
+test_capsule_sh_follows_symlinks() {
+  local tdir="$TEST_TMPDIR/capsule-sh-symlink"
+  local help_file="$tdir/help"
+  local link=""
+  mkdir -p "$tdir/links" "$tdir/bin"
+  ln -s "$SCRIPT_PATH" "$tdir/links/capsule"
+  ln -s ../links/capsule "$tdir/bin/capsule"
+
+  for link in links/capsule bin/capsule; do
+    : >"$help_file"
+    if "$tdir/$link" --help >"$help_file" 2>&1; then
+      pass "capsule.sh runs through the $link symlink"
+    else
+      fail "capsule.sh runs through the $link symlink"
+    fi
+    assert_file_contains "$help_file" 'capsule run' \
+      "capsule.sh shows run help through the $link symlink"
+  done
+}
+
 test_completion_subcommand() {
   local tdir="$TEST_TMPDIR/completion"
   local config_home="$tdir/config"
@@ -7919,6 +7940,7 @@ main() {
   fi
 
   test_command_layout
+  test_capsule_sh_follows_symlinks
   test_completion_subcommand
   test_completion_quotes_install_path
   test_compose_contract
