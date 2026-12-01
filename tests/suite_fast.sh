@@ -2792,6 +2792,54 @@ EOF
     "custom compose without cli.image reports a clear error"
 }
 
+# Verify the cli.image check follows the file's own YAML indentation.
+test_custom_compose_cli_image_any_indentation() {
+  local tdir="$TEST_TMPDIR/custom-image-indent"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local custom_dir="$tdir/custom"
+  local custom_compose="$custom_dir/compose.yml"
+  mkdir -p "$custom_dir"
+  make_mock_bin "$mock_bin"
+
+  cat >"$custom_compose" <<'EOF'
+services:
+    # Four-space indentation is valid YAML.
+    cli:
+        build:
+            context: ${CAPSULE_CUSTOM_DIR}
+
+        image: indented-capsule:local
+EOF
+  DOCKER_GID=1111 CAPSULE_CUSTOM_COMPOSE="$custom_compose" \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file" || true
+  assert_file_not_contains "$err_file" \
+    "custom compose must define services.cli.image" \
+    "custom compose accepts cli.image with four-space indentation"
+  assert_equals \
+    "compose -f $COMPOSE_PATH -f $custom_compose run --rm cli true" \
+    "$(value_from_log ARGS "$log_file")" \
+    "four-space custom compose reaches the runtime"
+
+  : >"$log_file"
+  cat >"$custom_compose" <<'EOF'
+services:
+    cli:
+        build:
+            image: nested-capsule:local
+EOF
+  if DOCKER_GID=1111 CAPSULE_CUSTOM_COMPOSE="$custom_compose" \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file"; then
+    fail "custom compose rejects an image nested below cli fields"
+  else
+    pass "custom compose rejects an image nested below cli fields"
+  fi
+  assert_file_contains "$err_file" \
+    "custom compose must define services.cli.image" \
+    "a nested image reports the cli.image error"
+}
+
 test_explicit_docker_gid_passthrough() {
   local tdir="$TEST_TMPDIR/explicit"
   local mock_bin="$tdir/bin"
@@ -7877,6 +7925,7 @@ main() {
   test_custom_compose_requires_existing_file
   test_custom_compose_requires_readable_file
   test_custom_compose_requires_cli_image
+  test_custom_compose_cli_image_any_indentation
   test_explicit_docker_gid_passthrough
   test_debug_mode_enables_xtrace
   test_debug_mode_redacts_github_token

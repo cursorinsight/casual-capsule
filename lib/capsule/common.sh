@@ -440,26 +440,49 @@ EOF
 }
 
 # Return success when the custom compose file defines services.cli.image.
+# YAML allows any consistent indentation, so the first service key and the
+# first cli field set the levels instead of fixed widths.
 custom_compose_has_cli_image() {
   local compose_file="$1"
 
   awk '
+    function indent_of(line) {
+      match(line, /^ */)
+      return RLENGTH
+    }
     /^[[:space:]]*services:[[:space:]]*$/ {
       in_services = 1
       in_cli = 0
+      service_indent = -1
       next
     }
-    in_services && /^[^[:space:]#]/ {
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ {
+      next
+    }
+    in_services && /^[^[:space:]]/ {
       in_services = 0
       in_cli = 0
     }
-    in_services && /^  [^[:space:]#][^:]*:[[:space:]]*$/ {
-      in_cli = ($0 ~ /^  cli:[[:space:]]*$/)
-      next
+    in_services {
+      indent = indent_of($0)
+      if (service_indent < 0) {
+        service_indent = indent
+      }
+      if (indent <= service_indent) {
+        in_cli = (indent == service_indent && $0 ~ /^ *cli:[[:space:]]*$/)
+        field_indent = -1
+        next
+      }
     }
-    in_cli && /^    image:[[:space:]]*[^[:space:]#]+/ {
-      found = 1
-      exit 0
+    in_cli {
+      if (field_indent < 0) {
+        field_indent = indent
+      }
+      if (indent == field_indent &&
+          $0 ~ /^ *image:[[:space:]]*[^[:space:]#]+/) {
+        found = 1
+        exit 0
+      }
     }
     END {
       exit(found ? 0 : 1)
