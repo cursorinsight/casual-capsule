@@ -649,6 +649,10 @@ commands using `--remote` therefore reach the requested remote daemon. The
 context lookup honors `--config DIR`, `--config=DIR`, and `DOCKER_CONFIG`.
 The image's own default socket still uses normal Capsule routing.
 
+Like Docker itself, the router lets a nonempty `DOCKER_HOST` win over
+`DOCKER_CONTEXT`. Docker-backed Capsules set `DOCKER_HOST`, so select a context
+there with `docker --context` or after `unset DOCKER_HOST`.
+
 `capsule-docker endpoint` reports the same routing decision without starting
 an engine. Its output has three tab-separated fields: scope (`local`, `host`,
 `external`, or `none`), engine (`podman`, `dockerd`, `docker`, `external`, or

@@ -2001,6 +2001,17 @@ test_list_labels_implicit_remote_docker_endpoints() {
     "list labels the active remote Docker context"
   assert_file_not_contains "$context_out" 'wrong-local-user' \
     "list avoids local UID lookup for a remote Docker context"
+
+  # Docker prefers DOCKER_HOST, so a local context must not relabel it.
+  DOCKER_HOST=tcp://builder:2376 DOCKER_CONTEXT=local-context \
+    CAPSULE_RUNTIME=docker MOCK_CONTEXT_HOST=unix:///local/docker.sock \
+    MOCK_DOCKER_PS="$docker_ps" MOCK_DOCKER_INSPECT="$docker_inspect" \
+    MOCK_ID_USER=wrong-local-user \
+    run_capsule "$mock_bin" "$log_file" list >"$tdir/both-out"
+  assert_file_contains "$tdir/both-out" 'tcp://builder:2376' \
+    "list labels DOCKER_HOST when it overrides DOCKER_CONTEXT"
+  assert_file_not_contains "$tdir/both-out" 'wrong-local-user' \
+    "list avoids local UID lookup when DOCKER_HOST overrides a context"
 }
 
 test_list_queries_remote_docker_without_workdir_or_approval() {
@@ -6755,6 +6766,12 @@ test_router_endpoint_contract() {
     run_router "$dir" capsule-docker endpoint >"$dir/endpoint"
   assert_file_contains "$dir/endpoint" 'ssh://context-host' \
     "endpoint resolves an explicitly selected Docker context"
+  DOCKER_HOST=ssh://remote-host DOCKER_CONTEXT=custom \
+    MOCK_ROUTER_CONTEXT_HOST=ssh://context-host \
+    run_router "$dir" capsule-docker endpoint >"$dir/endpoint"
+  assert_equals "$(printf 'external\texternal\tssh://remote-host')" \
+    "$(cat "$dir/endpoint")" \
+    "endpoint follows Docker in preferring DOCKER_HOST over a context"
   for argument in '' --unknown --start=; do
     if run_router "$dir" capsule-docker endpoint "$argument" \
       >"$dir/out" 2>"$dir/err"; then

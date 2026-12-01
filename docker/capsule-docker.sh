@@ -132,7 +132,8 @@ start_dockerd() {
 
 # Resolve routing without starting an engine unless explicitly requested.
 # Output is scope, engine, endpoint, separated by tabs. Configuration flags
-# are forwarded to the real client's context queries.
+# are forwarded to the real client's context queries. Like Docker, a
+# nonempty DOCKER_HOST wins over DOCKER_CONTEXT.
 resolve_endpoint() {
   local start="$1"
   local engine=""
@@ -140,7 +141,7 @@ resolve_endpoint() {
   local endpoint="${DOCKER_HOST:-}"
   shift
 
-  if [[ -n "$context" ]] || [[ -z "$endpoint" ]]; then
+  if [[ -z "$endpoint" ]]; then
     if [[ -z "$context" ]]; then
       context="$("$REAL_DOCKER" "$@" context show)"
     fi
