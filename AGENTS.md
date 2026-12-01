@@ -76,6 +76,9 @@ Assisted-by: Copilot:claude-sonnet-4.6
 - `compose.github-token.yml`: Optional build and runtime GitHub token secret;
   the CLI includes this override only when `GITHUB_API_TOKEN` is nonempty.
 - `Makefile`: Help, lint/check, and test entry points.
+- `.github/workflows/ci.yml`: CI for lint, all suites on the host and inside
+  Docker- and podman-backed Capsules, a tokenless Compose image build, and
+  the fast suite under macOS Bash 3.2 with Apple container host checks.
 - `bin/capsule`: User-facing command dispatcher. Omitting a subcommand keeps
   the legacy run behavior.
 - `capsule.sh`: Backward-compatible wrapper for `bin/capsule`.
@@ -110,6 +113,8 @@ Assisted-by: Copilot:claude-sonnet-4.6
   buildx, and the Engine when `CAPSULE_WITH_DOCKERD=1`.
 - `docker/mise.sh`: Activates `mise` and Bash completions for
   interactive shells.
+- `docker/compose-nvidia.yml`: Compose override that reserves all NVIDIA
+  GPUs; added when a profile sets `gpu = "all"`.
 - `tests/check_all.sh`: Repo-wide lint/check script.
 - `tests/suite_fast.sh`: Fast Bash contract tests.
 - `tests/suite_e2e.sh`: Docker- and podman-backed end-to-end tests;
@@ -118,3 +123,5 @@ Assisted-by: Copilot:claude-sonnet-4.6
 - `tests/test_all.sh`: Runs fast then e2e suites.
 - `tests/lib/harness.sh`: Shared pass/fail/skip reporting, assertions, and
   summary for the suites and `check_all.sh`.
+- `tests/fixtures/`: Example project, custom-Compose Capsule, test profile,
+  and storage-capability probe used by the suites.

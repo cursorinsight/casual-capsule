@@ -4,9 +4,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #-------------------------------------------------------------------------------
-# Test suite that runs Capsule and Docker.
+# Test suite that runs Capsule against real container engines.
 #
-# These test cases use mocking to avoid calling into Docker.
+# These test cases build images and run Capsules with Docker, podman, or
+# Apple container. A case whose engine is unavailable is skipped, or fails
+# under CAPSULE_E2E_STRICT=1; the Apple case needs CAPSULE_E2E_APPLE=1.
 #-------------------------------------------------------------------------------
 
 set -euo pipefail
