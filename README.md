@@ -1546,7 +1546,10 @@ design. To test the Apple backend itself, run the opt-in command above on
 the Mac host, where the `container` service can start VMs.
 
 `check_all.sh` runs `dclint`, `hadolint`, and `shellcheck` on discovered files.
-When one of these tools is missing, it prints a warning and skips that linter.
+When one of these tools is missing, it runs the tool's container image through
+Docker instead. Without a `docker` command, it records a skip for that linter.
+A `docker` command that cannot run the image, for example because no engine
+answers or the daemon cannot see the checkout's path, fails that check.
 
 `test_all.sh` prints each suite name before running it. Both suites and
 `check_all.sh` report through `tests/lib/harness.sh`, so they share one
