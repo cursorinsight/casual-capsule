@@ -1524,6 +1524,19 @@ test_suites_share_the_harness() {
     "strict harness mode names the skipped check"
 }
 
+# E2E assertions read only the output of the command they check, so a line
+# an earlier case printed, such as "capsule example ok", cannot pass a later
+# case whose Capsule never ran.
+# shellcheck disable=SC2016
+test_e2e_assertions_read_their_own_run() {
+  local e2e="$ROOT_DIR/tests/suite_e2e.sh"
+
+  assert_file_contains "$e2e" '"$@" 2>&1 | tee "$RUN_LOG" | log_stream' \
+    "e2e commands keep their own output apart from the suite log"
+  assert_file_not_contains "$e2e" 'assert_file_contains "$LOG_FILE"' \
+    "e2e assertions do not search the whole suite log"
+}
+
 # Give the doctor a host of its own: a podman that answers rootless, a
 # systemd that grants scopes, and a shellcheck that fails the way a mise
 # shim with no version does.
@@ -8008,6 +8021,7 @@ main() {
   test_check_all_ignores_an_unusable_linter
   test_check_all_reports_skip_reasons
   test_suites_share_the_harness
+  test_e2e_assertions_read_their_own_run
   test_doctor_reports_each_backend_and_probes_by_running
   test_doctor_names_a_stale_session_bus
   test_doctor_checks_gid_capacity
