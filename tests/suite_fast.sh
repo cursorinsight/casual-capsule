@@ -5058,6 +5058,29 @@ EOF
   assert_file_contains "$err_file" \
     'Dockerfile content must not contain FROM' \
     "a forbidden FROM instruction reports a clear error"
+
+  # Past two pipe buffers, a piped writer outlives grep -q's first match.
+  {
+    cat <<'EOF'
+version = 1
+name = "invalid"
+
+[dockerfile]
+content = '''
+FROM alpine:3.20
+EOF
+    awk 'BEGIN { for (i = 0; i < 30000; i++) print "RUN true" }'
+    printf "'''\n"
+  } >"$profile_dir/capsule.toml"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    build --custom --profile "$profile_dir" 2>"$err_file"; then
+    fail "profiles reject FROM in content larger than a pipe buffer"
+  else
+    pass "profiles reject FROM in content larger than a pipe buffer"
+  fi
+  assert_file_contains "$err_file" \
+    'Dockerfile content must not contain FROM' \
+    "large Dockerfile content reports the forbidden FROM"
 }
 
 test_profiles_conflict_with_custom_compose() {
@@ -6011,6 +6034,9 @@ case "$*" in
   'system status') exit "${MOCK_CONTAINER_STOPPED:-0}" ;;
   'system property list --format json')
     printf '%s\n' "${MOCK_CONTAINER_PROPERTIES:-$kernel}"
+    for ((i = 0; i < ${MOCK_CONTAINER_PADDING:-0}; i++)); do
+      printf '{"padding":%d}\n' "$i"
+    done
     ;;
 esac
 exit 0
@@ -6028,7 +6054,12 @@ test_doctor_reports_podman_dns_on_macos() {
   cat >"$bin_dir/podman" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  'machine list'*) printf 'true\n' ;;
+  'machine list'*)
+    printf 'true\n'
+    for ((i = 0; i < ${MOCK_MACHINE_PADDING:-0}; i++)); do
+      printf 'false\n'
+    done
+    ;;
   *Rootless*) printf 'true crun\nuid 65537\ngid 65537\n' ;;
   *OCIRuntime.Name*) printf 'crun\n' ;;
 esac
@@ -6036,6 +6067,12 @@ exit 0
 EOF
   chmod +x "$bin_dir/podman"
   printf 'nameserver 192.0.2.53\n' >"$tdir/resolv.conf"
+
+  # Output past two pipe buffers keeps the writer busy after the match.
+  PATH="$bin_dir" CAPSULE_RESOLV_CONF="$tdir/resolv.conf" \
+    MOCK_MACHINE_PADDING=30000 "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" 'PASS  a podman machine is running' \
+    "the doctor finds a running machine in a list larger than a pipe"
 
   PATH="$bin_dir" CAPSULE_RESOLV_CONF="$tdir/resolv.conf" \
     "$DOCTOR_PATH" >"$out_file" 2>&1 || true
@@ -6094,6 +6131,13 @@ test_doctor_reports_apple_backend_on_macos() {
   assert_file_contains "$out_file" \
     'run: container system kernel set --recommended' \
     "the doctor names the fix for a missing Apple container kernel"
+
+  # Output past two pipe buffers keeps the writer busy after the match.
+  PATH="$bin_dir" MOCK_CONTAINER_PADDING=10000 \
+    "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" \
+    'PASS  a Linux kernel is configured for container VMs' \
+    "the doctor finds the kernel in a property list larger than a pipe"
 
   rm -f "$bin_dir/container"
   PATH="$bin_dir" "$DOCTOR_PATH" >"$out_file" 2>&1 || true

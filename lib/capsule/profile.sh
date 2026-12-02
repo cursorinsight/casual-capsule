@@ -308,12 +308,13 @@ profile_array_contains() {
 validate_profile_fragment() {
   local fragment="$1"
 
-  if printf '%s' "$fragment" | grep -Eiq \
-    '^[[:space:]]*FROM([[:space:]]|$)'; then
+  # Feed grep a here-string, not a pipe: grep -q exits at the first match,
+  # and under pipefail the writer's SIGPIPE would then pass a large fragment.
+  if grep -Eiq '^[[:space:]]*FROM([[:space:]]|$)' <<<"$fragment"; then
     profile_parse_error 'Dockerfile content must not contain FROM'
   fi
-  if printf '%s' "$fragment" | grep -Eiq \
-    '^[[:space:]]*#[[:space:]]*(syntax|escape)='; then
+  if grep -Eiq '^[[:space:]]*#[[:space:]]*(syntax|escape)=' \
+    <<<"$fragment"; then
     profile_parse_error 'Dockerfile content must not contain parser directives'
   fi
 }

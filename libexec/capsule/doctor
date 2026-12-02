@@ -236,8 +236,13 @@ check_podman_linger() {
 
 # Check what a podman machine needs on macOS.
 check_podman_machine() {
-  if ! podman machine list --format '{{.Running}}' 2>/dev/null |
-    grep -q true; then
+  local running=""
+
+  # Capture before matching: under pipefail, grep -q stopping at its first
+  # match would fail the pipeline while podman is still writing.
+  running="$(podman machine list --format '{{.Running}}' 2>/dev/null)" ||
+    running=''
+  if ! grep -q true <<<"$running"; then
     fail 'no podman machine is running' \
       'run: podman machine init && podman machine start'
     return 1
@@ -308,6 +313,7 @@ check_vm_dns() {
 # hosts print nothing for it.
 check_apple() {
   local major=""
+  local properties=""
 
   [[ "$(uname -s)" == "Darwin" ]] || return 0
   section 'Apple container backend (opt-in: --runtime apple)'
@@ -334,8 +340,10 @@ check_apple() {
 
   # Homebrew installs leave this unset, and every VM, builds included, then
   # fails with "default kernel not configured".
-  if ! container system property list --format json 2>/dev/null |
-    grep -q '"binaryPath" *: *"[^"]'; then
+  # Capture first, as for podman machine list above.
+  properties="$(container system property list --format json \
+    2>/dev/null)" || properties=''
+  if ! grep -q '"binaryPath" *: *"[^"]' <<<"$properties"; then
     warn 'no Linux kernel appears to be configured for container VMs' \
       'run: container system kernel set --recommended'
     return 0
