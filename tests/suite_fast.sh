@@ -6853,11 +6853,24 @@ make_router_env() {
   for tool in bash basename cat chmod mkdir rm sleep; do
     ln -sf "$(command -v "$tool")" "$dir/bin/$tool"
   done
+  # macOS has no flock(1); a stand-in that grants every lock keeps the other
+  # router cases running there, and the start race case skips.
+  if command -v flock >/dev/null 2>&1; then
+    ln -sf "$(command -v flock)" "$dir/bin/flock"
+  else
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/bin/flock"
+    chmod +x "$dir/bin/flock"
+  fi
 
   cat >"$dir/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "system" ]] && [[ "${2:-}" == "service" ]]; then
+  printf 'PODMAN_START\n' >>"${ROUTER_LOG:?}"
+  if { : >&9; } 2>/dev/null; then
+    printf 'PODMAN_LOCK_FD_INHERITED\n' >>"$ROUTER_LOG"
+  fi
+  sleep "${MOCK_PODMAN_START_DELAY:-0}"
   for arg in "$@"; do
     case "$arg" in
       unix://*) : >"${arg#unix://}" ;;
@@ -6920,6 +6933,9 @@ for arg in "$@"; do
   esac
 done
 printf 'DOCKERD_ARGS=%s\n' "$*" >>"${ROUTER_LOG:?}"
+if { : >&9; } 2>/dev/null; then
+  printf 'DOCKERD_LOCK_FD_INHERITED\n' >>"$ROUTER_LOG"
+fi
 sleep 5
 EOF
     chmod +x "$dir/bin/dockerd-rootless.sh"
@@ -6982,6 +6998,41 @@ test_router_starts_the_podman_socket_on_first_use() {
   assert_file_not_contains "$dir/err2" \
     'first use' \
     "a second command reuses the running socket silently"
+
+  stop_router_env "$dir"
+}
+
+# Two first-use commands at once must share one engine. Each used to remove
+# the socket and start its own, which orphaned the first engine.
+test_router_serializes_first_use_starts() {
+  local dir="$TEST_TMPDIR/router-race"
+  local pid=""
+  local status=0
+
+  if ! command -v flock >/dev/null 2>&1; then
+    skip "flock unavailable; skipping the router start race case"
+    return
+  fi
+  make_router_env "$dir"
+
+  # The slow start keeps the socket missing while the second command looks.
+  MOCK_PODMAN_START_DELAY=2 \
+    run_router "$dir" docker ps >/dev/null 2>"$dir/err1" &
+  pid=$!
+  MOCK_PODMAN_START_DELAY=2 \
+    run_router "$dir" docker ps >/dev/null 2>"$dir/err2" || status=$?
+  wait "$pid" || status=$?
+
+  assert_equals 0 "$status" "both concurrent first-use commands succeed"
+  assert_equals 1 "$(grep -c PODMAN_START "$dir/routed")" \
+    "concurrent first-use commands start one podman service"
+  assert_equals 1 "$(cat "$dir/err1" "$dir/err2" | grep -c 'first use')" \
+    "only the command that starts the engine announces it"
+  assert_equals 2 \
+    "$(grep -c "ROUTED=$dir/state/podman.sock ARGS=ps" "$dir/routed")" \
+    "both concurrent commands reach the shared podman socket"
+  assert_file_not_contains "$dir/routed" 'LOCK_FD_INHERITED' \
+    "the running podman service does not keep the start lock"
 
   stop_router_env "$dir"
 }
@@ -7085,6 +7136,8 @@ test_router_switch_to_dockerd_sticks() {
     "dockerd keeps execution state private to this Capsule"
   assert_file_contains "$dir/routed" "--pidfile=$dir/state/docker.pid" \
     "dockerd keeps its PID file private to this Capsule"
+  assert_file_not_contains "$dir/routed" 'DOCKERD_LOCK_FD_INHERITED' \
+    "the running dockerd does not keep the start lock"
 
   run_router "$dir" docker ps >/dev/null 2>&1 || true
   assert_file_contains "$dir/routed" \
@@ -8149,6 +8202,7 @@ main() {
   test_runtime_docker_keeps_docker_with_podman_available
   test_runtime_flag_rejects_bad_values
   test_router_starts_the_podman_socket_on_first_use
+  test_router_serializes_first_use_starts
   test_router_reports_engine_status
   test_router_endpoint_contract
   test_router_switch_to_dockerd_sticks
