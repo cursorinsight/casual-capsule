@@ -714,6 +714,20 @@ still enforce the selected endpoint and fail if it cannot be reached.
     volume name. Existing dockerd data under `~/.local/share/docker` is left
     untouched, but is no longer used automatically.
 
+*   **One podman Capsule runs on an inner volume at a time.** Each Capsule
+    runs an engine of its own and keeps its runtime state to itself, so a
+    second engine on the same volume would take the first Capsule's running
+    containers for leftovers of a reboot and reset them: they would drop
+    out of `docker ps` and ignore `docker stop` while they kept running.
+    Docker likewise requires a separate data root for each daemon. Capsule
+    therefore refuses to start a podman Capsule on a volume that a running
+    one uses, for example from a second terminal in the same workspace,
+    and does so before any build the command asked for.
+    For that terminal, use `--workspace NAME`, which gives the Capsule a
+    separate store of its own that persists under that name, at the cost
+    of a separate image cache; `--runtime docker`, which does not mount
+    this volume; or `CAPSULE_INNER_VOLUME`.
+
 *   **The host's Docker daemon is out of reach unless you ask for it.**
     `--host-docker` binds the host socket into the Capsule for the cases
     where you deliberately want it; without the flag the Capsule only has
@@ -1267,6 +1281,14 @@ Run options:
     meaningful on the podman backend, which is otherwise isolated from it.
     The apple backend rejects it.
 
+*   `--workspace NAME`: Give a podman Capsule a separate inner engine store
+    beside the workspace's default one, so that it can run next to another
+    Capsule in the same workspace. The store is a volume named like the
+    default one with `-NAME` appended, and it keeps its images, containers
+    and volumes for the next Capsule started with the same NAME in this
+    workspace. NAME starts with a letter or digit and holds only letters,
+    digits, `-` and `_`. Other backends ignore it with a warning.
+
 *   `--publish HOST[:CONTAINER]`: Publish a container port on the host when
     running the container. May be passed multiple times.
 
@@ -1369,7 +1391,7 @@ empty value, `0`, `false`, `no`, or `off`.
     Default: `casual-capsule-home`. Ignored under `--private-home`.
 
 *   `CAPSULE_INNER_VOLUME`: Volume holding the podman inner engine's images,
-    volumes and containers.
+    volumes and containers. `--workspace` takes precedence.
 
     Default: derived from the workspace path, so each project gets its own.
 

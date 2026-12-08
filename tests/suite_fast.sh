@@ -52,6 +52,7 @@ unset CAPSULE_INNER_DIR
 unset CAPSULE_ENGINE_DIR
 unset CAPSULE_IMAGE
 unset CAPSULE_INNER_ENGINE
+unset CAPSULE_INNER_VOLUME
 unset CAPSULE_MEMORY
 unset CAPSULE_CPUS
 unset CAPSULE_DNS
@@ -103,6 +104,7 @@ TEST_TMPDIR="$(CDPATH='' cd -- "$TEST_TMPDIR" && pwd -P)"
 trap 'rm -rf "$TEST_TMPDIR"' EXIT
 export XDG_CACHE_HOME="$TEST_TMPDIR/cache"
 export XDG_CONFIG_HOME="$TEST_TMPDIR/config"
+export XDG_RUNTIME_DIR="$TEST_TMPDIR/run"
 PROFILE_CACHE_DIR="$XDG_CACHE_HOME/capsule/profiles"
 
 # shellcheck disable=SC1091
@@ -330,6 +332,23 @@ if [[ "${1:-}" == "image" ]] && [[ "${2:-}" == "exists" ]]; then
 fi
 
 printf 'PODMAN_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+# Report whether the launcher leaked its inner volume lock into the Capsule's
+# podman, and whether it still holds that lock while the Capsule runs.
+if [[ "${1:-}" == "run" ]]; then
+  if { : >&8; } 2>/dev/null; then
+    printf 'PODMAN_LOCK_FD_INHERITED\n' >>"$MOCK_LOG"
+  fi
+  if [[ -n "${MOCK_PODMAN_LOCK_FILE:-}" ]]; then
+    lock_status=0
+    flock -n -E 75 "$MOCK_PODMAN_LOCK_FILE" true 2>/dev/null ||
+      lock_status=$?
+    case "$lock_status" in
+      0) printf 'PODMAN_LOCK=free\n' >>"$MOCK_LOG" ;;
+      75) printf 'PODMAN_LOCK=held\n' >>"$MOCK_LOG" ;;
+      *) printf 'PODMAN_LOCK=error\n' >>"$MOCK_LOG" ;;
+    esac
+  fi
+fi
 if [[ "${1:-}" == save ]]; then
   [[ "${MOCK_SAVE_FAIL:-0}" -eq 0 ]] || exit 1
   output=""
@@ -6332,6 +6351,240 @@ test_podman_inner_volume_is_per_workspace() {
   fi
 }
 
+# A second podman Capsule on a volume a running one uses would reset that
+# Capsule's containers, so the launcher refuses it before podman run.
+test_podman_refuses_a_shared_inner_volume() {
+  local holders='capsule-first-1234, capsule-other-5678 already runs on'
+  setup_mock_case podman-shared-inner
+
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS=$'capsule-first-1234\ncapsule-other-5678' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule is refused on an inner volume another one uses"
+  else
+    pass "a Capsule is refused on an inner volume another one uses"
+  fi
+  assert_file_contains "$CASE_LOG" \
+    'PODMAN_PS_ARGS=ps --filter volume=capsule-test-inner ' \
+    "the refusal asks podman which containers use the inner volume"
+  assert_file_contains "$CASE_ERR" "$holders" \
+    "the refusal names every Capsule on the inner volume"
+  assert_file_contains "$CASE_ERR" \
+    'inner engine volume capsule-test-inner, and a second engine' \
+    "the refusal names the inner volume"
+  assert_file_contains "$CASE_ERR" \
+    'use --workspace NAME for a separate store, --runtime docker, or' \
+    "the refusal offers a separate store and the host daemon"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a refused Capsule never starts"
+
+  : >"$CASE_LOG"
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS_EXIT=1 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule that cannot check its inner volume is refused"
+  else
+    pass "a Capsule that cannot check its inner volume is refused"
+  fi
+  assert_file_contains "$CASE_ERR" \
+    'cannot check whether a running Capsule uses capsule-test-inner' \
+    "a failed inner volume check reports a clear error"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a Capsule whose inner volume check failed never starts"
+}
+
+# The lock covers the gap before a starting Capsule shows up in podman ps.
+# It stays with the launcher for the Capsule's life and never reaches the
+# Capsule's podman, whose helpers could otherwise keep it after the launcher.
+# A refused Capsule must not spend minutes on a build it asked for first,
+# while a build alone starts no Capsule and goes ahead.
+test_podman_refuses_a_shared_inner_volume_before_building() {
+  setup_mock_case podman-shared-inner-build
+
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS='capsule-first-1234' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --build true 2>"$CASE_ERR"; then
+    fail "a Capsule with --build is refused on a used inner volume"
+  else
+    pass "a Capsule with --build is refused on a used inner volume"
+  fi
+  assert_file_contains "$CASE_ERR" 'already runs on inner engine volume' \
+    "the --build refusal names the running Capsule's volume"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "the refusal comes before the image build"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS='capsule-first-1234' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" build 2>"$CASE_ERR" || true
+  assert_file_not_contains "$CASE_ERR" 'already runs on inner engine volume' \
+    "capsule build is not refused while a Capsule runs"
+  assert_podman_args_contain "$CASE_LOG" 'build' \
+    "capsule build still builds while a Capsule runs"
+}
+
+test_podman_holds_the_inner_volume_lock() {
+  local lock_file=""
+  setup_mock_case podman-inner-lock
+  lock_file="$CASE_DIR/run/capsule/inner-capsule-test-inner.lock"
+
+  if ! command -v flock >/dev/null 2>&1; then
+    skip "the inner volume lock needs flock(1)"
+    return
+  fi
+
+  XDG_RUNTIME_DIR="$CASE_DIR/run" CAPSULE_RUNTIME=podman \
+    CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_LOCK_FILE="$lock_file" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true
+
+  assert_file_contains "$CASE_LOG" 'PODMAN_LOCK=held' \
+    "the launcher holds the inner volume lock while its Capsule runs"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_LOCK_FD_INHERITED' \
+    "the Capsule's podman does not inherit the inner volume lock"
+  if flock -n "$lock_file" true 2>/dev/null; then
+    pass "the inner volume lock is released when the launcher exits"
+  else
+    fail "the inner volume lock is released when the launcher exits"
+  fi
+
+  # Stand in for a launcher that has checked but not yet started podman.
+  : >"$CASE_LOG"
+  mkdir -p "${lock_file%/*}"
+  exec 7>"$lock_file"
+  flock -n 7 || fail "the test can take the inner volume lock"
+  if XDG_RUNTIME_DIR="$CASE_DIR/run" CAPSULE_RUNTIME=podman \
+    CAPSULE_INNER_VOLUME=capsule-test-inner \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule is refused while another launcher holds the lock"
+  else
+    pass "a Capsule is refused while another launcher holds the lock"
+  fi
+  exec 7>&-
+  assert_file_contains "$CASE_ERR" \
+    'another Capsule already runs on inner engine volume capsule-test-inner' \
+    "a held lock reports the inner volume as in use"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a Capsule refused by the lock never starts"
+}
+
+# --workspace NAME gives a podman Capsule a separate inner store on the same
+# workspace, so it can run next to another Capsule there.
+test_podman_workspace_option_selects_a_separate_store() {
+  local default_volume=""
+  local named_volume=""
+  setup_mock_case podman-workspace
+  mkdir -p "$CASE_DIR/project"
+
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    run_capsule "$CASE_BIN" "$CASE_DIR/default" true
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    CAPSULE_INNER_VOLUME=custom-inner \
+    run_capsule "$CASE_BIN" "$CASE_DIR/joined" --workspace=dev true
+
+  default_volume="$(grep -o 'capsule-inner-[^ :]*' "$CASE_DIR/default" |
+    head -n1)"
+  named_volume="$(grep -o 'capsule-inner-[^ :]*' "$CASE_LOG" | head -n1)"
+  if [[ -n "$default_volume" ]] &&
+    [[ "$named_volume" == "${default_volume}-dev" ]]; then
+    pass "--workspace NAME keys a separate store on the same workspace"
+  else
+    fail "--workspace NAME keys a separate store on the same workspace"
+  fi
+  assert_podman_args_contain "$CASE_LOG" \
+    "--volume ${named_volume}:/var/lib/capsule/inner" \
+    "--workspace NAME mounts its store as the inner engine volume"
+  assert_file_contains "$CASE_LOG" \
+    "PODMAN_PS_ARGS=ps --filter volume=${named_volume} " \
+    "the in-use check looks at the named store"
+  assert_podman_args_contain "$CASE_DIR/joined" \
+    "--volume ${named_volume}:/var/lib/capsule/inner" \
+    "--workspace=NAME selects the same store over CAPSULE_INNER_VOLUME"
+}
+
+# --workspace only picks a podman store, so a Capsule on another backend
+# says it ignored the option rather than imply a separate store.
+test_workspace_option_warns_off_podman() {
+  local notice='--workspace only selects a podman store; ignoring it on the'
+  setup_mock_case workspace-off-podman
+
+  CAPSULE_RUNTIME=docker DOCKER_GID=1111 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "$notice docker backend" \
+    "a Docker Capsule says it ignores --workspace"
+  assert_file_contains "$CASE_LOG" 'compose' \
+    "the Docker Capsule still runs with --workspace"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=auto MOCK_PODMAN_INFO="false crun" DOCKER_GID=1111 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "$notice docker backend" \
+    "auto falling back to Docker says it ignores --workspace"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_not_contains "$CASE_ERR" "$notice" \
+    "a podman Capsule takes --workspace without a warning"
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "the podman Capsule runs with --workspace"
+}
+
+test_workspace_option_rejects_bad_names() {
+  local tdir="$TEST_TMPDIR/workspace-option"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local value=""
+  local form=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for value in '' '-dev' '_dev' 'a/b' 'dev.1' 'dev name'; do
+    for form in split joined; do
+      if [[ "$form" == split ]]; then
+        set -- --workspace "$value"
+      else
+        set -- "--workspace=${value}"
+      fi
+      : >"$log_file"
+      if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+        "$@" true 2>"$err_file"; then
+        fail "$form --workspace '${value}' is rejected"
+      else
+        pass "$form --workspace '${value}' is rejected"
+      fi
+      assert_file_contains "$err_file" 'capsule: error: --workspace' \
+        "$form --workspace '${value}' reports a clear error"
+      assert_file_not_contains "$log_file" 'ARGS=' \
+        "$form --workspace '${value}' never reaches an engine"
+    done
+  done
+
+  : >"$log_file"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --workspace 2>"$err_file"; then
+    fail "a --workspace without a NAME is rejected"
+  else
+    pass "a --workspace without a NAME is rejected"
+  fi
+  assert_file_contains "$err_file" '--workspace requires a NAME' \
+    "a --workspace without a NAME reports a clear error"
+
+  : >"$log_file"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --workspace dev true 2>"$err_file"; then
+    pass "the Docker backend accepts --workspace and has no store to split"
+  else
+    fail "the Docker backend accepts --workspace and has no store to split"
+  fi
+}
+
 test_podman_backend_translates_publish_and_volume() {
   setup_mock_case podman-options
 
@@ -8182,6 +8435,12 @@ main() {
   test_podman_profile_image_includes_base_identity
   test_nested_capsule_podman_uses_local_workdir
   test_podman_inner_volume_is_per_workspace
+  test_podman_refuses_a_shared_inner_volume
+  test_podman_refuses_a_shared_inner_volume_before_building
+  test_podman_holds_the_inner_volume_lock
+  test_podman_workspace_option_selects_a_separate_store
+  test_workspace_option_warns_off_podman
+  test_workspace_option_rejects_bad_names
   test_podman_backend_translates_publish_and_volume
   test_podman_backend_mounts_the_token_secret
   test_podman_host_docker_is_opt_in

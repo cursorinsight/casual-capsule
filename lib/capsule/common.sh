@@ -62,6 +62,7 @@ BASE_IMAGE_OVERRIDE=""
 RUNTIME_SELECTION=""
 RUNTIME_BACKEND=""
 HOST_DOCKER=0
+INNER_WORKSPACE=""
 PODMAN_RUN_ARGS=()
 PODMAN_CONTAINER_NAME=""
 PODMAN_SECRET_FILE=""
@@ -350,6 +351,7 @@ initialize_runtime_state() {
   set_runtime_selection "${CAPSULE_RUNTIME:-auto}"
   RUNTIME_BACKEND=""
   HOST_DOCKER=0
+  INNER_WORKSPACE=""
   PODMAN_RUN_ARGS=()
   PODMAN_CONTAINER_NAME=""
   PODMAN_SECRET_FILE=""
@@ -401,6 +403,7 @@ Options:
   -r, --remote HOST[:PORT]:/abs/path  Run on a remote Docker host over SSH.
       --runtime podman|docker|apple|auto  Backend (default: auto).
       --host-docker  Bind the host Docker socket into the Capsule.
+      --workspace NAME  Use a separate podman inner engine store keyed NAME.
   -v, --volume HOST:CONTAINER[:OPTIONS]  Bind-mount a host path. Repeatable.
       --build-custom  Build only the configured profile/custom image first.
       --no-cache  Pass --no-cache to build commands run by this script.
@@ -600,6 +603,23 @@ set_runtime_selection() {
   esac
 }
 
+# Record the named inner engine store for a podman Capsule. The name ends up
+# in a volume name, so it is held to the characters one allows.
+set_inner_workspace() {
+  local name="$1"
+
+  case "$name" in
+    '')
+      die '--workspace requires a NAME'
+      ;;
+    [!A-Za-z0-9]*|*[!A-Za-z0-9_-]*)
+      die "--workspace NAME must start with a letter or digit and hold" \
+        "only letters, digits, '-' and '_': ${name}"
+      ;;
+  esac
+  INNER_WORKSPACE="$name"
+}
+
 # Parse CLI flags and collect runtime arguments.
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -686,6 +706,17 @@ parse_args() {
         ;;
       --host-docker)
         HOST_DOCKER=1
+        shift
+        ;;
+      --workspace)
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
+          die '--workspace requires a NAME'
+        fi
+        set_inner_workspace "$2"
+        shift 2
+        ;;
+      --workspace=*)
+        set_inner_workspace "${1#--workspace=}"
         shift
         ;;
       -h|--help)
@@ -1358,11 +1389,14 @@ podman_container_name() {
 #
 # It is keyed on the workspace path, so every project gets its own images,
 # volumes and containers, and two projects never share an engine's storage.
+# --workspace NAME keys a further store on the same path; as a flag it wins
+# over CAPSULE_INNER_VOLUME.
 podman_inner_volume() {
   local workspace_name=""
   local namespace=""
+  local store=""
 
-  if [[ -n "${CAPSULE_INNER_VOLUME:-}" ]]; then
+  if [[ -n "${CAPSULE_INNER_VOLUME:-}" ]] && [[ -z "$INNER_WORKSPACE" ]]; then
     printf '%s\n' "$CAPSULE_INNER_VOLUME"
     return
   fi
@@ -1372,31 +1406,86 @@ podman_inner_volume() {
   if [[ -n "$PROFILE_NAMESPACE" ]]; then
     namespace="-${PROFILE_NAMESPACE}"
   fi
+  if [[ -n "$INNER_WORKSPACE" ]]; then
+    store="-${INNER_WORKSPACE}"
+  fi
 
-  printf 'capsule-inner-%s%s-%s\n' \
+  printf 'capsule-inner-%s%s-%s%s\n' \
     "${workspace_name:-workspace}" \
     "$namespace" \
-    "$(path_token "$CAPSULE_HOST_WORKDIR")"
+    "$(path_token "$CAPSULE_HOST_WORKDIR")" \
+    "$store"
+}
+
+# Print the host directory for the launcher's per-run files. A macOS podman
+# machine shares HOME, not arbitrary host cache paths.
+podman_runtime_dir() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '%s\n' "$HOME/.cache/capsule/runtime"
+  elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/capsule/runtime"
+  else
+    printf '%s\n' "$XDG_RUNTIME_DIR/capsule"
+  fi
+}
+
+# Refuse to start on an inner engine volume a running Capsule uses. Each
+# Capsule runs an engine of its own and keeps its runtime state private, so a
+# second engine on the volume takes the first one's running containers for
+# leftovers of a reboot and resets them.
+#
+# Checking alone leaves a gap until the first container appears, so the
+# launcher also holds a lock on the volume, on fd 8, for as long as its
+# Capsule runs. It is taken after the last podman query, so no engine helper
+# can inherit it. macOS has no flock(1); there the check applies alone.
+claim_podman_inner_volume() {
+  local volume=""
+  local lock_dir=""
+
+  refuse_used_podman_inner_volume
+  volume="$(podman_inner_volume)"
+  command -v flock >/dev/null 2>&1 || return 0
+  lock_dir="$(podman_runtime_dir)"
+  mkdir -p "$lock_dir"
+  chmod 700 "$lock_dir"
+  exec 8>"${lock_dir}/inner-${volume//[!A-Za-z0-9_.-]/_}.lock"
+  if ! flock -n 8; then
+    refuse_shared_inner_volume 'another Capsule' "$volume"
+  fi
+}
+
+# Explain why this Capsule cannot share the volume, and the ways around it.
+# Die when a running container uses this workspace's inner engine volume.
+refuse_used_podman_inner_volume() {
+  local volume=""
+  local holders=""
+  local newline=$'\n'
+
+  volume="$(podman_inner_volume)"
+  if ! holders="$(podman ps --filter "volume=${volume}" \
+    --format '{{.Names}}')"; then
+    die "cannot check whether a running Capsule uses ${volume}"
+  fi
+  if [[ -n "$holders" ]]; then
+    refuse_shared_inner_volume "${holders//$newline/, }" "$volume"
+  fi
+}
+
+refuse_shared_inner_volume() {
+  die "${1} already runs on inner engine volume ${2}, and a second" \
+    "engine would reset its containers; use --workspace NAME for a" \
+    "separate store, --runtime docker, or CAPSULE_INNER_VOLUME"
 }
 
 # Write the GitHub token where podman can mount it as a runtime secret.
 configure_podman_secret() {
-  local cache_home="${XDG_CACHE_HOME:-$HOME/.cache}"
   local secret_dir=""
 
   if [[ -z "${GITHUB_API_TOKEN:+set}" ]]; then
     return
   fi
 
-  # A macOS podman machine shares HOME, not arbitrary host cache paths.
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    secret_dir="$HOME/.cache/capsule/runtime"
-  elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-    secret_dir="$cache_home/capsule/runtime"
-  else
-    secret_dir="$XDG_RUNTIME_DIR/capsule"
-  fi
-
+  secret_dir="$(podman_runtime_dir)"
   mkdir -p "$secret_dir"
   chmod 700 "$secret_dir"
   PODMAN_SECRET_FILE="${secret_dir}/github_api_token.$$"
@@ -1624,6 +1713,11 @@ run_podman_backend() {
   configure_podman_secret
   trap cleanup_runtime_state EXIT INT TERM
 
+  # A Capsule on the inner volume would refuse this one only after the
+  # build, so refuse before spending the time; the lock comes before run.
+  if [[ "$BUILD_ONLY" -ne 1 && "$BUILD_MODE" != "none" ]]; then
+    refuse_used_podman_inner_volume
+  fi
   if [[ "$BUILD_MODE" == "all" ]]; then
     mise_version="$(fetch_mise_version)"
     run_image_build podman "$mise_version"
@@ -1639,7 +1733,8 @@ run_podman_backend() {
 
   require_podman_image
   build_podman_run_args
-  podman "${PODMAN_RUN_ARGS[@]}" || exit_code=$?
+  claim_podman_inner_volume
+  podman "${PODMAN_RUN_ARGS[@]}" 8>&- || exit_code=$?
 
   cleanup_runtime_state
   return "$exit_code"
@@ -2080,6 +2175,10 @@ main() {
   configure_custom_compose
   validate_build_mode
   resolve_runtime_backend
+  if [[ -n "$INNER_WORKSPACE" && "$RUNTIME_BACKEND" != "podman" ]]; then
+    warn "--workspace only selects a podman store; ignoring it on the" \
+      "${RUNTIME_BACKEND} backend"
+  fi
   if [[ "$RUNTIME_BACKEND" == "docker" ]]; then
     configure_docker_target
     warn_docker_host_override
