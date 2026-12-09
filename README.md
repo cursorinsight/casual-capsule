@@ -352,10 +352,11 @@ capsule doctor
 ```
 
 It covers both backends -- the Docker client, its compose plugin and daemon;
-podman's rootless mode, sub-id range, systemd user scopes, delegated cgroup
-controllers, OCI runtime and lingering, or the podman machine on macOS -- and
-the linters this repository's own checks reach for. On macOS it also checks
-the opt-in Apple container backend: the CLI, its service, and the VM kernel.
+podman's rootless mode, sub-id range, session bus and systemd user scopes
+(unless podman uses cgroupfs), delegated cgroup controllers, OCI runtime and
+lingering, or the podman machine on macOS -- and the linters this
+repository's own checks reach for. On macOS it also checks the opt-in Apple
+container backend: the CLI, its service, and the VM kernel.
 
 A warning costs a capability and leaves the host usable. A failure means
 something that looks available cannot actually run, and the command exits
@@ -458,7 +459,8 @@ so remote and custom-Compose requests can use Docker. Set a nested command's
 *   **A reachable systemd user bus** on Linux, because rootless podman asks
     your own `systemd --user` manager to create a cgroup scope for every
     container. Without it the runtime falls back to the system manager,
-    polkit refuses the request, and nothing starts.
+    polkit refuses the request, and nothing starts. Capsule checks the bus
+    before it starts podman.
     [How to check and fix it](#when-podman-cannot-start-a-container).
 
 *   **A Linux VM on macOS**, which podman manages itself (`podman machine
@@ -528,6 +530,12 @@ not trust `systemctl --user` or `systemd-run --user` here: both reach the
 user manager through `$XDG_RUNTIME_DIR/systemd/private` rather than through
 the bus, so they answer happily while the bus itself is wrong.
 
+Capsule runs the same probe before it builds or starts anything with podman,
+whenever a session bus exists and podman reports the `systemd` cgroup
+manager. When systemd does not answer, `--runtime podman` stops with
+`systemd does not answer on the session bus` and the likely fix, and `auto`
+uses Docker and says why.
+
 If the probe fails, podman fails the same way, and the cause is one of the
 three pieces that have to line up:
 `pam_systemd` gives a login session `/run/user/$(id -u)` and a
@@ -541,7 +549,12 @@ working default.
     to `dbus-launch`, which puts a private bus in `/tmp/dbus-XXXXXX` and
     exports its address. systemd is not on that bus. Install the package,
     then log out of the desktop completely: a new terminal inherits the
-    stale address from the session that spawned it.
+    stale address from the session that spawned it. An explicit
+    `dbus-launch` in `~/.xsession` or `~/.xinitrc`, common with minimal
+    window managers, does the same even when the package is installed:
+    start the window manager without it, after running
+    `dbus-update-activation-environment --systemd DISPLAY XAUTHORITY` so
+    that programs the bus starts on demand can still reach the display.
 
 *   **Over SSH**, `DBUS_SESSION_BUS_ADDRESS` is normally unset and the
     fallback does the right thing, so the causes are the package missing, or
@@ -573,6 +586,11 @@ cat >> ~/.config/containers/containers.conf <<'EOF'
 cgroup_manager = "cgroupfs"
 EOF
 ```
+
+`capsule doctor` then skips its session bus and systemd scope checks. Podman
+also switches to cgroupfs on its own when it finds no session bus at all,
+and warns about it on every command; the doctor reports that fallback as a
+warning with the bus fix, since the Capsule still runs.
 
 Once the bus works, a container that still dies on `unable to get oom kill
 count` has a cgroup problem rather than a bus problem. systemd has to

@@ -40,3 +40,30 @@ podman_host_reason() {
     printf 'insufficient subordinate %s (need 65536; install uidmap)\n' GIDs
   fi
 }
+
+# Succeed when systemd answers on the session bus, the bus runc and crun ask
+# for each container's cgroup scope. "systemctl --user" is no substitute: it
+# reaches the user manager through $XDG_RUNTIME_DIR/systemd/private and
+# answers even when this bus is wrong.
+session_bus_has_systemd() {
+  busctl --user call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping \
+    >/dev/null 2>&1
+}
+
+# Name why the session bus is unusable, so the remedy fits the cause. A
+# desktop dbus-launch leaves an address in /tmp that has no systemd on it,
+# and that address overrides the working default.
+session_bus_remedy() {
+  local runtime_bus="${XDG_RUNTIME_DIR:-}/bus"
+  local address="${DBUS_SESSION_BUS_ADDRESS:-}"
+
+  if [[ -e "$runtime_bus" ]] && [[ -n "$address" ]] &&
+    [[ "$address" != "unix:path=${runtime_bus}"* ]]; then
+    printf 'DBUS_SESSION_BUS_ADDRESS skips %s; unset it or point it there\n' \
+      "$runtime_bus"
+    return 0
+  fi
+
+  printf '%s\n' 'install dbus-user-session, then log out and back in'
+}

@@ -87,7 +87,8 @@ Assisted-by: Copilot:claude-sonnet-4.6
 - `lib/capsule/common.sh`: Shared run, build, list, backend, and host-path
   logic.
 - `lib/capsule/podman.sh`: Shared rootless UID/GID capacity checks for the
-  launcher, doctor, E2E tests, and CI.
+  launcher, doctor, E2E tests, and CI, and the session bus probe the
+  launcher and doctor share.
 - `lib/capsule/apple.sh`: Shared Apple container host checks (macOS, Apple
   silicon, running service) for the launcher, list, doctor, and E2E tests.
 - `lib/capsule/dns.sh`: DNS servers the apple and podman backends pass to

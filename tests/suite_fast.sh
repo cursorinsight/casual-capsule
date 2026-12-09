@@ -74,6 +74,8 @@ unset CAPSULE_EXPECTED_DOCKER_HOST
 unset CAPSULE_NO_DOCKER_HOST_WARNING
 unset GITHUB_API_TOKEN
 unset CAPSULE_REQUIRE_HOST_DOCKER
+# The launcher probes any session bus it finds, so keep the host's out.
+unset DBUS_SESSION_BUS_ADDRESS
 
 # Succeed when a directory's mount lets mocks run and honors file
 # capabilities. macOS has no findmnt, and its temporary directory has
@@ -307,6 +309,11 @@ if [[ "${1:-}" == "info" ]]; then
   if [[ -n "${MOCK_PODMAN_INFO_FAIL:-}" ]]; then
     exit 1
   fi
+  if [[ "$*" == *CgroupManager* ]]; then
+    printf 'PODMAN_CGROUP_QUERY=1\n' >>"${MOCK_LOG:-/dev/null}"
+    printf '%s\n' "${MOCK_PODMAN_CGROUP_MANAGER:-systemd}"
+    exit 0
+  fi
   printf '%s\n' "${MOCK_PODMAN_INFO:-true ${MOCK_PODMAN_RUNTIME:-crun}}"
   printf 'uid %s\ngid %s\n' \
     "${MOCK_PODMAN_UID_COUNT:-65537}" "${MOCK_PODMAN_GID_COUNT:-65537}"
@@ -458,9 +465,15 @@ fi
 printf '2024.1.0\n'
 EOF
 
+  cat >"$dir/busctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'BUSCTL_CALL=%s\n' "$*" >>"${MOCK_LOG:-/dev/null}"
+exit "${MOCK_BUSCTL_EXIT:-0}"
+EOF
+
   chmod +x "$dir/capsule-docker"
   chmod +x "$dir/docker" "$dir/podman" "$dir/stat" "$dir/uname" "$dir/ls" \
-    "$dir/id" "$dir/curl" "$dir/ssh" "$dir/container"
+    "$dir/id" "$dir/curl" "$dir/ssh" "$dir/container" "$dir/busctl"
 }
 
 run_capsule() {
@@ -1596,6 +1609,13 @@ case "$*" in
       "${MOCK_PODMAN_UID_COUNT:-65537}" "${MOCK_PODMAN_GID_COUNT:-65537}"
     ;;
   *OCIRuntime.Name*) printf 'runc\n' ;;
+  *CgroupManager*)
+    if [[ -n "${MOCK_PODMAN_CGROUP_FALLBACK:-}" ]]; then
+      printf '%s\n' 'level=warning msg="The cgroupv2 manager is set to' \
+        'level=warning msg="Falling back to --cgroup-manager=cgroupfs"' >&2
+    fi
+    printf '%s\n' "${MOCK_PODMAN_CGROUP_MANAGER:-systemd}"
+    ;;
 esac
 exit 0
 EOF
@@ -1707,6 +1727,55 @@ test_doctor_names_a_stale_session_bus() {
   assert_file_contains "$out_file" \
     'install dbus-user-session' \
     "the doctor names the package when no user bus exists at all"
+}
+
+# Under cgroupfs podman asks systemd for nothing, so neither the session bus
+# nor a systemd scope may fail the host. A fallback to cgroupfs for want of a
+# bus still costs enforced limits, so it warns with the bus remedy.
+test_doctor_skips_systemd_checks_under_cgroupfs() {
+  local tdir="$TEST_TMPDIR/doctor-cgroupfs"
+  local bin_dir="$tdir/bin"
+  local out_file="$tdir/out"
+  local mode=""
+  mkdir -p "$tdir"
+  make_doctor_bin "$bin_dir"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$bin_dir/busctl"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$bin_dir/systemd-run"
+  chmod +x "$bin_dir/busctl" "$bin_dir/systemd-run"
+
+  for mode in chosen fallback; do
+    if [[ "$mode" == "chosen" ]]; then
+      PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+        MOCK_PODMAN_CGROUP_MANAGER=cgroupfs \
+        "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+      assert_file_contains "$out_file" \
+        'PASS  podman uses cgroupfs, so it needs no systemd session bus' \
+        "the doctor passes a podman that uses cgroupfs"
+    else
+      PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+        MOCK_PODMAN_CGROUP_MANAGER=cgroupfs MOCK_PODMAN_CGROUP_FALLBACK=1 \
+        "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+      assert_file_contains "$out_file" \
+        'WARN  podman finds no session bus and falls back to cgroupfs' \
+        "the doctor warns when podman falls back to cgroupfs"
+      assert_file_contains "$out_file" 'install dbus-user-session' \
+        "the cgroupfs fallback names the bus remedy"
+    fi
+    assert_file_not_contains "$out_file" 'systemd does not answer' \
+      "cgroupfs ($mode) skips the session bus check"
+    assert_file_not_contains "$out_file" 'will not create a scope' \
+      "cgroupfs ($mode) skips the systemd scope check"
+    assert_file_contains "$out_file" 'podman uses the runc runtime' \
+      "cgroupfs ($mode) goes on to the rest of the podman checks"
+    assert_file_contains "$out_file" ', 0 failed' \
+      "cgroupfs ($mode) leaves the doctor without failures"
+  done
+
+  PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+    "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" \
+    'FAIL  systemd does not answer on the session bus' \
+    "the systemd cgroup manager still needs systemd on the session bus"
 }
 
 test_test_runner_clears_inherited_runtime() {
@@ -6873,6 +6942,123 @@ test_explicit_podman_does_not_fall_back() {
   done
 }
 
+# A bus dbus-launch started has no systemd on it, and crun fails there with
+# an sd-bus error that never names the bus, so the launcher probes it first.
+test_podman_refuses_a_session_bus_without_systemd() {
+  local run_dir=""
+  local stale='unix:path=/tmp/dbus-Legacy'
+  local reason='systemd does not answer on the session bus'
+  setup_mock_case podman-session-bus
+  run_dir="$CASE_DIR/run"
+  mkdir -p "$run_dir"
+  : >"$run_dir/bus"
+
+  if CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "explicit podman refuses a session bus without systemd"
+  else
+    pass "explicit podman refuses a session bus without systemd"
+  fi
+  assert_file_contains "$CASE_ERR" \
+    "cannot use podman: ${reason} (DBUS_SESSION_BUS_ADDRESS skips" \
+    "the refusal blames the session bus address"
+  assert_file_contains "$CASE_ERR" \
+    "skips $run_dir/bus; unset it or point it there)" \
+    "the refusal names the bus to use instead"
+  assert_file_contains "$CASE_LOG" \
+    'BUSCTL_CALL=--user call org.freedesktop.systemd1' \
+    "the launcher asks the session bus for systemd"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "a session bus without systemd never reaches podman run"
+  assert_file_not_contains "$CASE_LOG" 'compose' \
+    "explicit podman does not fall back over the session bus"
+
+  : >"$CASE_LOG"
+  if CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" build 2>"$CASE_ERR"; then
+    fail "a podman build refuses a session bus without systemd"
+  else
+    pass "a podman build refuses a session bus without systemd"
+  fi
+  assert_file_contains "$CASE_ERR" "cannot use podman: ${reason}" \
+    "the build refusal names the session bus"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "a session bus without systemd never reaches podman build"
+
+  : >"$CASE_LOG"
+  rm -f "$run_dir/bus"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" \
+    "${reason} (install dbus-user-session" \
+    "without a user bus the refusal names the package"
+
+  : >"$CASE_LOG"
+  : >"$run_dir/bus"
+  CAPSULE_RUNTIME=auto MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "not using podman: ${reason}" \
+    "auto names the session bus when it uses Docker instead"
+  assert_file_contains "$CASE_LOG" 'compose' \
+    "auto runs the Docker backend over a session bus without systemd"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "auto never starts podman on a session bus without systemd"
+}
+
+# The probe must not refuse a host podman can run on: systemd answering,
+# podman on cgroupfs, no bus at all (podman then picks cgroupfs itself), and
+# a Mac, whose podman runs in a VM.
+test_podman_session_bus_check_spares_working_hosts() {
+  local run_dir=""
+  setup_mock_case podman-session-bus-ok
+  run_dir="$CASE_DIR/run"
+  mkdir -p "$run_dir" "$CASE_DIR/home/project"
+  : >"$run_dir/bus"
+
+  CAPSULE_RUNTIME=podman XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$run_dir/bus" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman runs when systemd answers on the session bus"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_CGROUP_QUERY=' \
+    "a working bus skips the cgroup manager query"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    MOCK_PODMAN_CGROUP_MANAGER=cgroupfs \
+    DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/dbus-Legacy' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman on cgroupfs runs whatever the session bus is"
+  assert_file_not_contains "$CASE_ERR" 'session bus' \
+    "podman on cgroupfs draws no session bus warning"
+
+  : >"$CASE_LOG"
+  rm -f "$run_dir/bus"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman runs when there is no session bus to probe"
+  assert_file_not_contains "$CASE_LOG" 'BUSCTL_CALL=' \
+    "no session bus means no probe"
+
+  : >"$CASE_LOG"
+  : >"$run_dir/bus"
+  HOME="$CASE_DIR/home" CAPSULE_WORKDIR="$CASE_DIR/home/project" \
+    MOCK_UNAME=Darwin CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 \
+    XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/dbus-Legacy' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "a Mac runs podman without probing a session bus"
+  assert_file_not_contains "$CASE_LOG" 'BUSCTL_CALL=' \
+    "a Mac never probes the session bus"
+}
+
 test_podman_checks_uid_and_gid_capacity() {
   local count=""
   setup_mock_case podman-id-capacity
@@ -8499,6 +8685,7 @@ main() {
   test_e2e_assertions_read_their_own_run
   test_doctor_reports_each_backend_and_probes_by_running
   test_doctor_names_a_stale_session_bus
+  test_doctor_skips_systemd_checks_under_cgroupfs
   test_doctor_checks_gid_capacity
   test_github_token_is_optional
   test_ci_runs_nested_capsules_for_each_backend
@@ -8622,6 +8809,8 @@ main() {
   test_podman_backend_requires_built_image
   test_podman_falls_back_when_rootful
   test_explicit_podman_does_not_fall_back
+  test_podman_refuses_a_session_bus_without_systemd
+  test_podman_session_bus_check_spares_working_hosts
   test_podman_checks_uid_and_gid_capacity
   test_podman_falls_back_without_a_subid_range
   test_podman_falls_back_when_engine_unreachable

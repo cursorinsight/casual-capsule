@@ -1196,6 +1196,35 @@ podman_launcher_reason() {
   fi
 }
 
+# Print the reason the session bus would stop rootless podman, if any. With
+# the systemd cgroup manager, runc and crun ask systemd on that bus for every
+# container's scope, and a bus without systemd, such as one dbus-launch
+# started, fails them with an error that never names the bus. Podman itself
+# switches to cgroupfs when it finds no bus, so only an existing bus is
+# probed, and podman is asked which manager it settled on only after the
+# probe fails.
+podman_session_bus_reason() {
+  local manager=""
+
+  [[ "$(uname -s)" != "Darwin" ]] || return 0
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] &&
+    [[ ! -e "${XDG_RUNTIME_DIR:-}/bus" ]]; then
+    return 0
+  fi
+  command -v busctl >/dev/null 2>&1 || return 0
+  if session_bus_has_systemd; then
+    return 0
+  fi
+
+  manager="$(
+    podman info --format '{{.Host.CgroupManager}}' 2>/dev/null
+  )" || return 0
+  [[ "$manager" == "systemd" ]] || return 0
+
+  printf 'systemd does not answer on the session bus (%s)\n' \
+    "$(session_bus_remedy)"
+}
+
 # Print the reason a path is unusable from a podman machine, if any. The
 # machine shares the user home with its guest, so a workspace outside it has
 # no path the VM can resolve.
@@ -1329,6 +1358,10 @@ resolve_runtime_backend() {
   if [[ -z "$reason" ]]; then
     capture_podman_info
     reason="$(podman_host_reason "$PODMAN_INFO_OUTPUT")"
+  fi
+
+  if [[ -z "$reason" ]]; then
+    reason="$(podman_session_bus_reason)"
   fi
 
   if [[ -z "$reason" ]]; then
