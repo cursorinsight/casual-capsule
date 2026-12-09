@@ -59,6 +59,8 @@ Assisted-by: Copilot:claude-sonnet-4.6
 6. Handle Linux and macOS Docker socket GID differences.
 7. Capsule resolves UID/GID via `id -u` / `id -g`.
    `CAPSULE_UID` / `CAPSULE_GID` override. Fallback: `1000:100`.
+   The Capsule user never gets UID 0 or primary GID 0: a detected 0
+   uses the fallback, and an explicit 0 or non-decimal value is refused.
 8. `docker/entrypoint.sh` adjusts UID/GID, Docker socket group,
    and home ownership, then drops privileges.
 9. Keep baseline image tools: `rg`, `fd`, `jq`, `shellcheck`,

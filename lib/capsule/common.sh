@@ -300,13 +300,41 @@ detect_host_id() {
   return 1
 }
 
+# Succeed when a decimal id is 0, including spellings such as "00".
+is_root_id() {
+  case "$1" in
+    ''|*[!0]*) return 1 ;;
+  esac
+}
+
+# Die unless an explicit id is a decimal number. useradd and usermod resolve
+# names and signed numbers too, so "root" or "+0" would get past the 0 check.
+require_decimal_id() {
+  case "$2" in
+    ''|*[!0-9]*) die "$1 must be a decimal number: $2" ;;
+  esac
+}
+
 # Resolve CAPSULE_UID and CAPSULE_GID from env, host id, or defaults.
+#
+# The Capsule's user never takes id 0: UID 0 would make it root and skip the
+# privilege drop, and GID 0 would put it in the root group. An explicit 0 is
+# refused; a detected one, from running capsule as root, gets the default.
 initialize_user_ids() {
   local used_default_ids=0
+  local replaced_root_ids=0
 
   if [[ -n "${CAPSULE_UID:-}" ]]; then
+    require_decimal_id CAPSULE_UID "$CAPSULE_UID"
+    if is_root_id "$CAPSULE_UID"; then
+      die 'CAPSULE_UID must not be 0, because the Capsule user would be root'
+    fi
     export CAPSULE_UID
   elif CAPSULE_UID="$(detect_host_id "$DEFAULT_CAPSULE_UID" "-u")"; then
+    if is_root_id "$CAPSULE_UID"; then
+      CAPSULE_UID="$DEFAULT_CAPSULE_UID"
+      replaced_root_ids=1
+    fi
     export CAPSULE_UID
   else
     export CAPSULE_UID
@@ -314,8 +342,17 @@ initialize_user_ids() {
   fi
 
   if [[ -n "${CAPSULE_GID:-}" ]]; then
+    require_decimal_id CAPSULE_GID "$CAPSULE_GID"
+    if is_root_id "$CAPSULE_GID"; then
+      die 'CAPSULE_GID must not be 0, because the Capsule user would join' \
+        'the root group'
+    fi
     export CAPSULE_GID
   elif CAPSULE_GID="$(detect_host_id "$DEFAULT_CAPSULE_GID" "-g")"; then
+    if is_root_id "$CAPSULE_GID"; then
+      CAPSULE_GID="$DEFAULT_CAPSULE_GID"
+      replaced_root_ids=1
+    fi
     export CAPSULE_GID
   else
     export CAPSULE_GID
@@ -325,6 +362,11 @@ initialize_user_ids() {
   if [[ "$used_default_ids" -eq 1 ]]; then
     warn "cannot detect host UID/GID; using defaults" \
       "(${CAPSULE_UID}:${CAPSULE_GID})"
+  fi
+  if [[ "$replaced_root_ids" -eq 1 ]]; then
+    warn "host UID/GID 0 cannot own the Capsule user; using" \
+      "${CAPSULE_UID}:${CAPSULE_GID} (set CAPSULE_UID and CAPSULE_GID to" \
+      "choose others)"
   fi
 }
 

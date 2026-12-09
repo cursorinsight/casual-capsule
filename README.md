@@ -870,6 +870,15 @@ Capsule auto-detects the host user's UID/GID via `id -u`/`id -g` and
 back to `1000:100` and prints a warning. The entrypoint handles UID/GID
 adjustment and Docker socket group membership at startup.
 
+The Capsule's user never gets UID 0 or primary GID 0: UID 0 would make it
+root, and GID 0 would make root its group. When `capsule` itself runs as
+root, so that `id -u` or `id -g` reports 0, Capsule replaces that ID alone,
+a UID of 0 with 1000 and a GID of 0 with 100, and prints a warning.
+`CAPSULE_UID` and `CAPSULE_GID` must be decimal numbers other than 0, and the
+entrypoint enforces the same when `docker compose` is used directly. A Docker
+socket owned by group 0 still adds the root group as a supplementary group,
+because that membership is what grants access to the socket.
+
 On the Docker backend, the entrypoint also migrates inner-engine storage
 owned by the previous runtime account to the selected UID/GID. Subordinate
 image-layer ownership, set-ID permissions, and file capabilities are preserved.
@@ -1424,11 +1433,13 @@ empty value, `0`, `false`, `no`, or `off`.
 
 *   `CAPSULE_UID`: Container user UID (user ID).
 
-    Default: The output of `id -u` on the host. If that doesn't work, then 1000.
+    Default: The output of `id -u` on the host. If that doesn't work or is 0,
+    then 1000. It must be a decimal number other than 0.
 
 *   `CAPSULE_GID`: Container user GID (group ID).
 
-    Default: The output of `id -g` on the host. If that doesn't work, then 100.
+    Default: The output of `id -g` on the host. If that doesn't work or is 0,
+    then 100. It must be a decimal number other than 0.
 
 *   `DOCKER_GID`: Docker socket GID.
 

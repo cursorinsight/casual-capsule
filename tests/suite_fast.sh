@@ -3056,6 +3056,108 @@ test_uid_gid_fallback_when_id_fails() {
     "fallback emits warning to stderr"
 }
 
+# Running capsule as root must not hand the Capsule user a root id, so a
+# detected 0 takes the default while any other detected id is kept.
+test_uid_gid_detected_zero_uses_defaults() {
+  local tdir="$TEST_TMPDIR/uid-detected-zero"
+  local mock_bin="$tdir/bin"
+  local err_file="$tdir/err"
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  DOCKER_GID=1111 MOCK_ID_UID=0 MOCK_ID_GID=0 \
+    run_capsule "$mock_bin" "$tdir/root.log" true 2>"$err_file"
+  assert_equals "1000" \
+    "$(value_from_log ENV_CAPSULE_UID "$tdir/root.log")" \
+    "a detected UID 0 falls back to 1000"
+  assert_equals "100" \
+    "$(value_from_log ENV_CAPSULE_GID "$tdir/root.log")" \
+    "a detected GID 0 falls back to 100"
+  assert_file_contains "$err_file" \
+    'host UID/GID 0 cannot own the Capsule user; using 1000:100' \
+    "a detected root id is replaced with a warning"
+
+  DOCKER_GID=1111 MOCK_ID_UID=501 MOCK_ID_GID=00 \
+    run_capsule "$mock_bin" "$tdir/group.log" true 2>"$err_file"
+  assert_equals "501" \
+    "$(value_from_log ENV_CAPSULE_UID "$tdir/group.log")" \
+    "a detected GID 0 alone keeps the detected UID"
+  assert_equals "100" \
+    "$(value_from_log ENV_CAPSULE_GID "$tdir/group.log")" \
+    "a detected GID spelled 00 also falls back to 100"
+  assert_file_contains "$err_file" 'using 501:100' \
+    "the warning names the ids Capsule uses instead"
+}
+
+test_uid_gid_explicit_zero_is_refused() {
+  local tdir="$TEST_TMPDIR/uid-explicit-zero"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local setting=""
+  local name=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for setting in CAPSULE_UID=0 CAPSULE_GID=0 CAPSULE_UID=00 CAPSULE_GID=000; do
+    name="${setting%%=*}"
+    : >"$log_file"
+    if (
+      export "$name=${setting#*=}"
+      DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" true
+    ) 2>"$err_file"; then
+      fail "$setting is refused"
+    else
+      pass "$setting is refused"
+    fi
+    assert_file_contains "$err_file" "capsule: error: $name must not be 0" \
+      "$setting reports a clear error"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "$setting never reaches Compose"
+  done
+}
+
+# useradd and usermod resolve names and signed numbers, so "root" and "+0"
+# would reach id 0 past the check for a literal 0.
+test_uid_gid_must_be_decimal() {
+  local tdir="$TEST_TMPDIR/uid-decimal"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local settings=(
+    CAPSULE_UID=+0 CAPSULE_GID=-0 CAPSULE_UID=root CAPSULE_GID=root
+    'CAPSULE_UID= 0' CAPSULE_GID=1e3
+  )
+  local setting=""
+  local name=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for setting in "${settings[@]}"; do
+    name="${setting%%=*}"
+    : >"$log_file"
+    if (
+      export "$name=${setting#*=}"
+      DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" true
+    ) 2>"$err_file"; then
+      fail "$setting is refused"
+    else
+      pass "$setting is refused"
+    fi
+    assert_file_contains "$err_file" \
+      "capsule: error: $name must be a decimal number" \
+      "$setting asks for a decimal number"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "$setting never reaches Compose"
+  done
+
+  : >"$log_file"
+  CAPSULE_UID=0501 CAPSULE_GID=20 DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file" || true
+  assert_equals "0501" "$(value_from_log ENV_CAPSULE_UID "$log_file")" \
+    "a decimal id with a leading zero is still accepted"
+}
+
 test_explicit_uid_gid_passthrough() {
   local tdir="$TEST_TMPDIR/uid-explicit"
   local mock_bin="$tdir/bin"
@@ -8168,6 +8270,73 @@ test_router_stop_releases_the_engines() {
   stop_router_env "$dir"
 }
 
+# The entrypoint's last guard against a root id for the Capsule user. The
+# guard runs on its own here, because the root path rewrites /etc/subuid
+# right after it.
+test_entrypoint_refuses_root_ids() {
+  local dir="$TEST_TMPDIR/entrypoint-root-ids"
+  local pair=""
+  local guard_line=""
+  local subuid_line=""
+  mkdir -p "$dir"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    sed -n '/^refuse_root_ids() {/,/^}/p' "$ENTRYPOINT_PATH"
+    cat <<'EOF'
+refuse_root_ids "$@"
+printf 'IDS_ACCEPTED\n'
+EOF
+  } >"$dir/guard"
+
+  for pair in 0:100 1000:0 00:100 0:0; do
+    if bash "$dir/guard" "${pair%%:*}" "${pair#*:}" \
+      >"$dir/out" 2>"$dir/err"; then
+      fail "the entrypoint refuses UID/GID $pair"
+    else
+      pass "the entrypoint refuses UID/GID $pair"
+    fi
+    assert_file_contains "$dir/err" \
+      'refusing UID/GID 0 for the Capsule user' \
+      "the entrypoint names the refused root id for $pair"
+    assert_file_not_contains "$dir/out" 'IDS_ACCEPTED' \
+      "the entrypoint stops before going on with $pair"
+  done
+
+  # useradd and usermod resolve these to 0 too.
+  for pair in +0:100 1000:-0 root:100 1000:root; do
+    if bash "$dir/guard" "${pair%%:*}" "${pair#*:}" \
+      >"$dir/out" 2>"$dir/err"; then
+      fail "the entrypoint refuses UID/GID $pair"
+    else
+      pass "the entrypoint refuses UID/GID $pair"
+    fi
+    assert_file_contains "$dir/err" 'UID/GID must be a decimal number' \
+      "the entrypoint asks for a decimal id instead of $pair"
+    assert_file_not_contains "$dir/out" 'IDS_ACCEPTED' \
+      "the entrypoint stops before going on with $pair"
+  done
+
+  if bash "$dir/guard" 1000 100 >"$dir/out" 2>"$dir/err" &&
+    grep -q 'IDS_ACCEPTED' "$dir/out"; then
+    pass "the entrypoint accepts ordinary ids such as 1000:100"
+  else
+    fail "the entrypoint accepts ordinary ids such as 1000:100"
+  fi
+
+  # The pattern matches the literal call, so its $ signs stay unexpanded.
+  # shellcheck disable=SC2016
+  guard_line="$(grep -n '^refuse_root_ids "\$TARGET_UID" "\$TARGET_GID"$' \
+    "$ENTRYPOINT_PATH" | cut -d: -f1 || true)"
+  subuid_line="$(grep -n '>/etc/subuid$' "$ENTRYPOINT_PATH" |
+    head -n1 | cut -d: -f1 || true)"
+  if [[ -n "$guard_line" && -n "$subuid_line" ]] &&
+    [[ "$guard_line" -lt "$subuid_line" ]]; then
+    pass "the root path checks the ids before changing any account state"
+  else
+    fail "the root path checks the ids before changing any account state"
+  fi
+}
+
 test_entrypoint_non_root_path_execs_the_command() {
   local dir="$TEST_TMPDIR/entrypoint-nonroot"
   mkdir -p "$dir/bin"
@@ -8378,6 +8547,9 @@ main() {
   test_token_presence_checks_do_not_expand_values
   test_uid_gid_autodetect
   test_uid_gid_fallback_when_id_fails
+  test_uid_gid_detected_zero_uses_defaults
+  test_uid_gid_explicit_zero_is_refused
+  test_uid_gid_must_be_decimal
   test_explicit_uid_gid_passthrough
   test_workdir_precedence
   test_host_workdir_defaults_to_current_workdir
@@ -8477,6 +8649,7 @@ main() {
   test_router_requires_requested_host_socket
   test_router_stop_releases_the_engines
   test_entrypoint_non_root_path_execs_the_command
+  test_entrypoint_refuses_root_ids
   test_entrypoint_inner_storage_ownership
   test_podman_image_contract
   test_entrypoint_non_root_contract

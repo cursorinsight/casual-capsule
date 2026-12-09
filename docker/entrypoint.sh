@@ -124,6 +124,30 @@ prepare_inner_storage() {
   fi
 }
 
+# Refuse to give the Capsule's account a root id. The launcher never passes
+# 0, but a direct "docker compose run" or an image built with GID 0 can: UID 0
+# would make the privilege drop a no-op, and GID 0 would put the user in the
+# root group. Only decimal ids pass, because useradd and usermod resolve
+# names and signed numbers such as "root" or "+0" to 0 as well.
+refuse_root_ids() {
+  local id=""
+
+  for id in "$@"; do
+    case "$id" in
+      ''|*[!0-9]*)
+        printf 'capsule: error: UID/GID must be a decimal number: %s\n' \
+          "$id" >&2
+        exit 1
+        ;;
+      *[!0]*) ;;
+      *)
+        printf 'capsule: error: refusing UID/GID 0 for the Capsule user\n' >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
 if [ "$(id -u)" != "0" ]; then
   set_user_environment
   refresh_gh_auth
@@ -134,6 +158,7 @@ CUR_UID="$(id -u user)"
 CUR_GID="$(id -g user)"
 TARGET_UID="${CAPSULE_UID:-$CUR_UID}"
 TARGET_GID="${CAPSULE_GID:-$CUR_GID}"
+refuse_root_ids "$TARGET_UID" "$TARGET_GID"
 CHANGED=0
 
 # Give nested rootless Podman every ordinary container ID, including Debian's
