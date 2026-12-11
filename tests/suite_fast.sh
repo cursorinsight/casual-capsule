@@ -832,8 +832,8 @@ test_compose_contract() {
     "compose allows the home mount to be overridden"
   # Compose warns on every run about an unset variable without a default.
   # The shell always sets PWD.
-  if grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_PATH" | \
-    grep -vqxF '${PWD}'; then
+  if grep -vqxF '${PWD}' \
+    < <(grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_PATH"); then
     fail "compose gives every interpolated variable a default"
   else
     pass "compose gives every interpolated variable a default"
@@ -4974,9 +4974,9 @@ EOF
     build --custom --profile "$profile_dir"
   assert_file_contains "$first_artifact/.complete" 'reuse-sentinel' \
     "complete generated profile artifacts are reused without rendering"
-  if find "$cache_dir" -type f \
+  if grep -q . < <(find "$cache_dir" -type f \
     \( -name '.Dockerfile.*' -o -name '.compose.yml.*' \
-    -o -name '.complete.*' \) | grep -q .; then
+    -o -name '.complete.*' \)); then
     fail "generated profile cache retains temporary files"
   else
     pass "generated profile cache publishes without temporary leftovers"
@@ -5494,7 +5494,7 @@ assert_podman_args_contain() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'PODMAN_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'PODMAN_ARGS=' "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
@@ -5507,7 +5507,7 @@ assert_podman_args_lack() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'PODMAN_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'PODMAN_ARGS=' "$log_file"); then
     fail "$msg (unexpected: $needle)"
   else
     pass "$msg"
@@ -5520,7 +5520,7 @@ assert_container_args_contain() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'CONTAINER_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'CONTAINER_ARGS=' "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
@@ -5533,7 +5533,7 @@ assert_container_args_lack() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'CONTAINER_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'CONTAINER_ARGS=' "$log_file"); then
     fail "$msg (unexpected: $needle)"
   else
     pass "$msg"
@@ -5705,14 +5705,14 @@ test_apple_backend_passes_dns_servers() {
   assert_container_args_contain "$CASE_LOG" \
     'build -t casual-capsule:local' \
     "the DNS case builds the image"
-  if grep -F 'CONTAINER_ARGS=build' "$CASE_LOG" |
-    grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9'; then
+  if grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9' \
+    < <(grep -F 'CONTAINER_ARGS=build' "$CASE_LOG"); then
     pass "apple builds use the Mac's resolvers"
   else
     fail "apple builds use the Mac's resolvers"
   fi
-  if grep -F 'CONTAINER_ARGS=run' "$CASE_LOG" |
-    grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9'; then
+  if grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9' \
+    < <(grep -F 'CONTAINER_ARGS=run' "$CASE_LOG"); then
     pass "apple runs use the Mac's resolvers"
   else
     fail "apple runs use the Mac's resolvers"
@@ -5781,7 +5781,8 @@ assert_podman_call_contains() {
   local needle="$3"
   local msg="$4"
 
-  if grep -F "PODMAN_ARGS=$prefix" "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" \
+    < <(grep -F "PODMAN_ARGS=$prefix" "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
