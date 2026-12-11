@@ -1506,6 +1506,86 @@ test_check_all_reports_skip_reasons() {
     "check_all names a missing shell linter"
 }
 
+# A new ShellCheck release adds warnings, so check_all.sh runs the version
+# CI pins: a local shellcheck of another version gives way to the pinned
+# image, and only without Docker runs anyway, with one warning.
+test_check_all_pins_the_ci_shellcheck_version() {
+  local tdir="$TEST_TMPDIR/check-all-shellcheck-pin"
+  local mock_bin="$tdir/bin"
+  local bare_bin="$tdir/bare-bin"
+  local dir=""
+  local log_file=""
+  local out_file=""
+  local version=""
+  local warnings=""
+
+  version="$(sed -n 's/^readonly SHELLCHECK_VERSION="\(.*\)"$/\1/p' \
+    "$CHECK_ALL_PATH")"
+  if [[ -z "$version" ]]; then
+    fail "check_all pins a ShellCheck version"
+    return
+  fi
+  assert_file_contains "$CI_PATH" "version: v$version" \
+    "CI pins the ShellCheck version check_all pins"
+
+  mkdir -p "$mock_bin" "$bare_bin"
+  for dir in "$mock_bin" "$bare_bin"; do
+    ln -s "$(command -v bash)" "$dir/bash"
+    ln -s "$(command -v dirname)" "$dir/dirname"
+    cat >"$dir/shellcheck" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  printf 'ShellCheck - shell script analysis tool\nversion: %s\n' \
+    "${MOCK_SHELLCHECK_VERSION:?}"
+  exit 0
+fi
+printf 'SHELLCHECK_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+exit "${MOCK_SHELLCHECK_STATUS:-0}"
+EOF
+    chmod +x "$dir/shellcheck"
+  done
+  cat >"$mock_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'DOCKER_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+EOF
+  chmod +x "$mock_bin/docker"
+
+  log_file="$tdir/pinned-log"
+  out_file="$tdir/pinned-out"
+  PATH="$mock_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION="$version" \
+    "$CHECK_ALL_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all runs a local shellcheck of the pinned version"
+  assert_file_not_contains "$log_file" 'koalaman/shellcheck' \
+    "check_all skips the image when the local shellcheck is pinned"
+
+  log_file="$tdir/other-log"
+  out_file="$tdir/other-out"
+  PATH="$mock_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION=0.10.0 \
+    "$CHECK_ALL_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$log_file" "koalaman/shellcheck:v$version" \
+    "check_all runs the pinned image over another local version"
+  assert_file_not_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all leaves another local shellcheck version unused"
+  assert_file_not_contains "$out_file" 'WARN:' \
+    "check_all needs no version warning when the image runs"
+
+  log_file="$tdir/bare-log"
+  out_file="$tdir/bare-out"
+  if PATH="$bare_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION=0.10.0 \
+    MOCK_SHELLCHECK_STATUS=1 "$CHECK_ALL_PATH" >"$out_file" 2>&1; then
+    fail "another local shellcheck version still fails check_all"
+  else
+    pass "another local shellcheck version still fails check_all"
+  fi
+  assert_file_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all without Docker runs another local shellcheck version"
+  warnings="$(grep -c "WARN: shellcheck is not version $version" \
+    "$out_file" || true)"
+  assert_equals "1" "$warnings" \
+    "check_all warns once that the local shellcheck is not CI's"
+}
+
 # The suites and check_all.sh report through one harness, so a change to the
 # result format or the summary reaches all of them.
 # shellcheck disable=SC2016
@@ -8682,6 +8762,7 @@ main() {
   test_check_all_docker_linters_use_capsule_host_workdir
   test_check_all_ignores_an_unusable_linter
   test_check_all_reports_skip_reasons
+  test_check_all_pins_the_ci_shellcheck_version
   test_suites_share_the_harness
   test_e2e_assertions_read_their_own_run
   test_doctor_reports_each_backend_and_probes_by_running

@@ -35,6 +35,15 @@ shellcheck_files=(
   tests/fixtures/*/*.sh
 )
 
+# CI pins the same ShellCheck release (.github/workflows/ci.yml); bump both
+# together. Each release adds warnings, so another version can pass here
+# and fail there.
+readonly SHELLCHECK_VERSION="0.12.0"
+readonly SHELLCHECK_IMAGE="koalaman/shellcheck:v${SHELLCHECK_VERSION}"
+
+# Tools already reported as not the pinned version, space-separated.
+version_warned=" "
+
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/lib/harness.sh"
 
@@ -113,30 +122,53 @@ tool_is_usable() {
     && "$tool" --version >/dev/null 2>&1
 }
 
+# Succeed when no version is wanted or the tool reports it. Only shellcheck
+# is pinned, and it prints "version: X.Y.Z" on a line of its own. Builtins
+# only, as check_all.sh may run with a minimal PATH.
+tool_has_version() {
+  local tool="$1"
+  local version="$2"
+  local output=""
+  local nl=$'\n'
+
+  [[ -n "$version" ]] || return 0
+  output="$("$tool" --version 2>/dev/null)" || return 1
+  [[ "$nl$output$nl" == *"${nl}version: $version$nl"* ]]
+}
+
+run_local_linter() {
+  local tool="$1"
+  shift
+  local output=""
+
+  if output="$("$tool" "$@" 2>&1)"; then
+    pass
+    return 0
+  fi
+  fail "$tool checks failed."
+  if [[ -n "$output" ]]; then
+    printf '%s\n' "$output" >&2
+  fi
+  return 1
+}
+
 run_linter() {
   local tool="$1"
-  local docker_image="$2"
-  local docker_ep="$3"  # entrypoint override; "" for image default
-  local category="$4"
-  shift 4
+  local version="$2"  # the version CI pins; "" accepts any
+  local docker_image="$3"
+  local docker_ep="$4"  # entrypoint override; "" for image default
+  local category="$5"
+  shift 5
   local files=("$@")
-  local output=""
 
   if [[ "${#files[@]}" -eq 0 ]]; then
     skip "no $category files; skipping $tool"
     return 0
   fi
 
-  if tool_is_usable "$tool"; then
-    if output="$("$tool" "${files[@]}" 2>&1)"; then
-      pass
-      return 0
-    fi
-    fail "$tool checks failed."
-    if [[ -n "$output" ]]; then
-      printf '%s\n' "$output" >&2
-    fi
-    return 1
+  if tool_is_usable "$tool" && tool_has_version "$tool" "$version"; then
+    run_local_linter "$tool" "${files[@]}"
+    return
   fi
 
   if [[ -n "$docker_image" ]] \
@@ -146,17 +178,29 @@ run_linter() {
     return
   fi
 
+  # Without Docker, another version still catches most problems, so run it
+  # and say once that CI may report more.
+  if tool_is_usable "$tool"; then
+    if [[ "$version_warned" != *" $tool "* ]]; then
+      version_warned+="$tool "
+      printf '\nWARN: %s is not version %s, which CI runs; %s\n' \
+        "$tool" "$version" 'it may pass what CI rejects' >&2
+    fi
+    run_local_linter "$tool" "${files[@]}"
+    return
+  fi
+
   skip "$tool unavailable; skipping $category lint"
   return 0
 }
 
 status=0
-run_linter dclint zavoloklom/dclint "" \
+run_linter dclint "" zavoloklom/dclint "" \
   Compose "${dclint_files[@]}" || status=1
-run_linter hadolint hadolint/hadolint /bin/hadolint \
+run_linter hadolint "" hadolint/hadolint /bin/hadolint \
   Dockerfile "${hadolint_files[@]}" || status=1
 for shellcheck_file in "${shellcheck_files[@]}"; do
-  run_linter shellcheck koalaman/shellcheck:stable "" \
+  run_linter shellcheck "$SHELLCHECK_VERSION" "$SHELLCHECK_IMAGE" "" \
     shell "$shellcheck_file" || status=1
 done
 

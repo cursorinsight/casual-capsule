@@ -1605,6 +1605,13 @@ Docker instead. Without a `docker` command, it records a skip for that linter.
 A `docker` command that cannot run the image, for example because no engine
 answers or the daemon cannot see the checkout's path, fails that check.
 
+ShellCheck is pinned to the release CI runs (`SHELLCHECK_VERSION` in
+`check_all.sh`, now 0.12.0), because each release adds warnings. A local
+`shellcheck` of another version, such as Debian's 0.10.0 in the Capsule
+image, gives way to the pinned `koalaman/shellcheck` image. Without a
+`docker` command, `check_all.sh` runs the local one anyway and warns that CI
+may report more.
+
 `test_all.sh` prints each suite name before running it. Both suites and
 `check_all.sh` report through `tests/lib/harness.sh`, so they share one
 pass, fail, and skip format and one summary.
