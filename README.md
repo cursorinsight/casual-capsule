@@ -352,10 +352,11 @@ capsule doctor
 ```
 
 It covers both backends -- the Docker client, its compose plugin and daemon;
-podman's rootless mode, sub-id range, systemd user scopes, delegated cgroup
-controllers, OCI runtime and lingering, or the podman machine on macOS -- and
-the linters this repository's own checks reach for. On macOS it also checks
-the opt-in Apple container backend: the CLI, its service, and the VM kernel.
+podman's rootless mode, sub-id range, session bus and systemd user scopes
+(unless podman uses cgroupfs), delegated cgroup controllers, OCI runtime and
+lingering, or the podman machine on macOS -- and the linters this
+repository's own checks reach for. On macOS it also checks the opt-in Apple
+container backend: the CLI, its service, and the VM kernel.
 
 A warning costs a capability and leaves the host usable. A failure means
 something that looks available cannot actually run, and the command exits
@@ -458,7 +459,8 @@ so remote and custom-Compose requests can use Docker. Set a nested command's
 *   **A reachable systemd user bus** on Linux, because rootless podman asks
     your own `systemd --user` manager to create a cgroup scope for every
     container. Without it the runtime falls back to the system manager,
-    polkit refuses the request, and nothing starts.
+    polkit refuses the request, and nothing starts. Capsule checks the bus
+    before it starts podman.
     [How to check and fix it](#when-podman-cannot-start-a-container).
 
 *   **A Linux VM on macOS**, which podman manages itself (`podman machine
@@ -528,6 +530,12 @@ not trust `systemctl --user` or `systemd-run --user` here: both reach the
 user manager through `$XDG_RUNTIME_DIR/systemd/private` rather than through
 the bus, so they answer happily while the bus itself is wrong.
 
+Capsule runs the same probe before it builds or starts anything with podman,
+whenever a session bus exists and podman reports the `systemd` cgroup
+manager. When systemd does not answer, `--runtime podman` stops with
+`systemd does not answer on the session bus` and the likely fix, and `auto`
+uses Docker and says why.
+
 If the probe fails, podman fails the same way, and the cause is one of the
 three pieces that have to line up:
 `pam_systemd` gives a login session `/run/user/$(id -u)` and a
@@ -541,7 +549,12 @@ working default.
     to `dbus-launch`, which puts a private bus in `/tmp/dbus-XXXXXX` and
     exports its address. systemd is not on that bus. Install the package,
     then log out of the desktop completely: a new terminal inherits the
-    stale address from the session that spawned it.
+    stale address from the session that spawned it. An explicit
+    `dbus-launch` in `~/.xsession` or `~/.xinitrc`, common with minimal
+    window managers, does the same even when the package is installed:
+    start the window manager without it, after running
+    `dbus-update-activation-environment --systemd DISPLAY XAUTHORITY` so
+    that programs the bus starts on demand can still reach the display.
 
 *   **Over SSH**, `DBUS_SESSION_BUS_ADDRESS` is normally unset and the
     fallback does the right thing, so the causes are the package missing, or
@@ -573,6 +586,11 @@ cat >> ~/.config/containers/containers.conf <<'EOF'
 cgroup_manager = "cgroupfs"
 EOF
 ```
+
+`capsule doctor` then skips its session bus and systemd scope checks. Podman
+also switches to cgroupfs on its own when it finds no session bus at all,
+and warns about it on every command; the doctor reports that fallback as a
+warning with the bus fix, since the Capsule still runs.
 
 Once the bus works, a container that still dies on `unable to get oom kill
 count` has a cgroup problem rather than a bus problem. systemd has to
@@ -649,6 +667,10 @@ commands using `--remote` therefore reach the requested remote daemon. The
 context lookup honors `--config DIR`, `--config=DIR`, and `DOCKER_CONFIG`.
 The image's own default socket still uses normal Capsule routing.
 
+Like Docker itself, the router lets a nonempty `DOCKER_HOST` win over
+`DOCKER_CONTEXT`. Docker-backed Capsules set `DOCKER_HOST`, so select a context
+there with `docker --context` or after `unset DOCKER_HOST`.
+
 `capsule-docker endpoint` reports the same routing decision without starting
 an engine. Its output has three tab-separated fields: scope (`local`, `host`,
 `external`, or `none`), engine (`podman`, `dockerd`, `docker`, `external`, or
@@ -709,6 +731,20 @@ still enforce the selected endpoint and fail if it cannot be reached.
     and the optional dockerd (`docker/`). `CAPSULE_INNER_VOLUME` overrides the
     volume name. Existing dockerd data under `~/.local/share/docker` is left
     untouched, but is no longer used automatically.
+
+*   **One podman Capsule runs on an inner volume at a time.** Each Capsule
+    runs an engine of its own and keeps its runtime state to itself, so a
+    second engine on the same volume would take the first Capsule's running
+    containers for leftovers of a reboot and reset them: they would drop
+    out of `docker ps` and ignore `docker stop` while they kept running.
+    Docker likewise requires a separate data root for each daemon. Capsule
+    therefore refuses to start a podman Capsule on a volume that a running
+    one uses, for example from a second terminal in the same workspace,
+    and does so before any build the command asked for.
+    For that terminal, use `--workspace NAME`, which gives the Capsule a
+    separate store of its own that persists under that name, at the cost
+    of a separate image cache; `--runtime docker`, which does not mount
+    this volume; or `CAPSULE_INNER_VOLUME`.
 
 *   **The host's Docker daemon is out of reach unless you ask for it.**
     `--host-docker` binds the host socket into the Capsule for the cases
@@ -851,6 +887,15 @@ Capsule auto-detects the host user's UID/GID via `id -u`/`id -g` and
 `999` on Linux). If UID/GID detection fails (e.g. `id` is unavailable), it falls
 back to `1000:100` and prints a warning. The entrypoint handles UID/GID
 adjustment and Docker socket group membership at startup.
+
+The Capsule's user never gets UID 0 or primary GID 0: UID 0 would make it
+root, and GID 0 would make root its group. When `capsule` itself runs as
+root, so that `id -u` or `id -g` reports 0, Capsule replaces that ID alone,
+a UID of 0 with 1000 and a GID of 0 with 100, and prints a warning.
+`CAPSULE_UID` and `CAPSULE_GID` must be decimal numbers other than 0, and the
+entrypoint enforces the same when `docker compose` is used directly. A Docker
+socket owned by group 0 still adds the root group as a supplementary group,
+because that membership is what grants access to the socket.
 
 On the Docker backend, the entrypoint also migrates inner-engine storage
 owned by the previous runtime account to the selected UID/GID. Subordinate
@@ -1183,6 +1228,37 @@ Remote run targets must be approved first. Build and read-only `list` queries
 do not need approval. Use an SSH config host alias when you need extra SSH
 options beyond the optional port in `HOST[:PORT]`.
 
+An inherited `DOCKER_HOST` can also select another daemon. Its images and
+home volumes may differ, so agents can require a new login and show different
+saved sessions. Workspace bind paths must exist on that daemon's host.
+Capsule warns about this when running or building with Docker. Unset
+`DOCKER_HOST` if it was left over from another project:
+
+```bash
+unset DOCKER_HOST
+capsule --runtime docker
+```
+
+The warning does not appear for explicit `--remote` targets or the Capsule's
+own Docker sockets, nor when `DOCKER_HOST` names the same endpoint as the
+Docker context in effect, such as `unix:///var/run/docker.sock` under the
+default context. Docker prefers `DOCKER_HOST` over `DOCKER_CONTEXT`, so
+setting a context does not silence it. Docker context selection applies again
+after unsetting `DOCKER_HOST`.
+
+If you set `DOCKER_HOST` on purpose, for example to a rootless Docker or
+podman socket, put the same value in `CAPSULE_EXPECTED_DOCKER_HOST`. The
+warning then stays quiet while `DOCKER_HOST` keeps exactly that value, and
+comes back if it points anywhere else:
+
+```bash
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+export CAPSULE_EXPECTED_DOCKER_HOST="$DOCKER_HOST"
+```
+
+`CAPSULE_NO_DOCKER_HOST_WARNING=1` turns the warning off entirely, including
+for a leftover value it would otherwise catch.
+
 ## 🔧 Configuration reference
 
 ### Command line options
@@ -1200,6 +1276,9 @@ capsule completion bash|zsh|fish
 Omitting the subcommand selects `run` for backward compatibility. Use an
 explicit `run` when the container command has the same name as a Capsule
 subcommand, for example `capsule run build`.
+
+Every long option that takes a value also accepts it after an equals sign,
+for example `--publish=8080:80`.
 
 Run options:
 
@@ -1228,6 +1307,14 @@ Run options:
 *   `--host-docker`: Bind the host's Docker socket into the Capsule. Only
     meaningful on the podman backend, which is otherwise isolated from it.
     The apple backend rejects it.
+
+*   `--workspace NAME`: Give a podman Capsule a separate inner engine store
+    beside the workspace's default one, so that it can run next to another
+    Capsule in the same workspace. The store is a volume named like the
+    default one with `-NAME` appended, and it keeps its images, containers
+    and volumes for the next Capsule started with the same NAME in this
+    workspace. NAME starts with a letter or digit and holds only letters,
+    digits, `-` and `_`. Other backends ignore it with a warning.
 
 *   `--publish HOST[:CONTAINER]`: Publish a container port on the host when
     running the container. May be passed multiple times.
@@ -1331,7 +1418,7 @@ empty value, `0`, `false`, `no`, or `off`.
     Default: `casual-capsule-home`. Ignored under `--private-home`.
 
 *   `CAPSULE_INNER_VOLUME`: Volume holding the podman inner engine's images,
-    volumes and containers.
+    volumes and containers. `--workspace` takes precedence.
 
     Default: derived from the workspace path, so each project gets its own.
 
@@ -1364,11 +1451,13 @@ empty value, `0`, `false`, `no`, or `off`.
 
 *   `CAPSULE_UID`: Container user UID (user ID).
 
-    Default: The output of `id -u` on the host. If that doesn't work, then 1000.
+    Default: The output of `id -u` on the host. If that doesn't work or is 0,
+    then 1000. It must be a decimal number other than 0.
 
 *   `CAPSULE_GID`: Container user GID (group ID).
 
-    Default: The output of `id -g` on the host. If that doesn't work, then 100.
+    Default: The output of `id -g` on the host. If that doesn't work or is 0,
+    then 100. It must be a decimal number other than 0.
 
 *   `DOCKER_GID`: Docker socket GID.
 
@@ -1377,6 +1466,13 @@ empty value, `0`, `false`, `no`, or `off`.
 *   `DOCKER_HOST`: Docker daemon endpoint for `docker compose`.
 
     Default: Docker CLI default. `--remote` sets `ssh://HOST[:PORT]`.
+
+*   `CAPSULE_EXPECTED_DOCKER_HOST`: A `DOCKER_HOST` value set on purpose.
+    While `DOCKER_HOST` equals it exactly, Capsule does not warn that
+    `DOCKER_HOST` may select a different daemon.
+
+*   `CAPSULE_NO_DOCKER_HOST_WARNING`: Never warn about `DOCKER_HOST` when
+    set to a true value.
 
 *   `CAPSULE_DOCKER_SOCKET_SOURCE`: Daemon-visible socket source in Compose.
 
@@ -1407,7 +1503,7 @@ empty value, `0`, `false`, `no`, or `off`.
     Default: empty. Each non-empty entry is passed before command-line
     `--volume` options.
 
-*   `CAPSULE_WORKDIR`: Workspace directory.
+*   `CAPSULE_WORKDIR`: Workspace directory. It must be an absolute path.
 
     Default: current working directory.
 
@@ -1504,7 +1600,17 @@ design. To test the Apple backend itself, run the opt-in command above on
 the Mac host, where the `container` service can start VMs.
 
 `check_all.sh` runs `dclint`, `hadolint`, and `shellcheck` on discovered files.
-When one of these tools is missing, it prints a warning and skips that linter.
+When one of these tools is missing, it runs the tool's container image through
+Docker instead. Without a `docker` command, it records a skip for that linter.
+A `docker` command that cannot run the image, for example because no engine
+answers or the daemon cannot see the checkout's path, fails that check.
+
+ShellCheck is pinned to the release CI runs (`SHELLCHECK_VERSION` in
+`check_all.sh`, now 0.12.0), because each release adds warnings. A local
+`shellcheck` of another version, such as Debian's 0.10.0 in the Capsule
+image, gives way to the pinned `koalaman/shellcheck` image. Without a
+`docker` command, `check_all.sh` runs the local one anyway and warns that CI
+may report more.
 
 `test_all.sh` prints each suite name before running it. Both suites and
 `check_all.sh` report through `tests/lib/harness.sh`, so they share one

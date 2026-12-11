@@ -4,9 +4,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #-------------------------------------------------------------------------------
-# Test suite that runs Capsule and Docker.
+# Test suite that runs Capsule against real container engines.
 #
-# These test cases use mocking to avoid calling into Docker.
+# These test cases build images and run Capsules with Docker, podman, or
+# Apple container. A case whose engine is unavailable is skipped, or fails
+# under CAPSULE_E2E_STRICT=1; the Apple case needs CAPSULE_E2E_APPLE=1.
 #-------------------------------------------------------------------------------
 
 set -euo pipefail
@@ -46,6 +48,7 @@ CUSTOM_TEST_IMAGE="fixture-custom-capsule:local"
 mkdir -p "$BUILD_DIR"
 TEST_TMPDIR="$(mktemp -d "$BUILD_DIR/suite_e2e.XXXXXX")"
 LOG_FILE="$TEST_TMPDIR/suite_e2e.log"
+RUN_LOG="$TEST_TMPDIR/run.log"
 : >"$LOG_FILE"
 
 # shellcheck disable=SC1091
@@ -84,8 +87,10 @@ log_stream() {
 }
 
 # Run a command and capture its combined output in the timestamped logfile.
+# RUN_LOG holds only this run's output, so assertions read it and an earlier
+# case's output cannot satisfy a later case.
 run_logged() {
-  "$@" 2>&1 | log_stream
+  "$@" 2>&1 | tee "$RUN_LOG" | log_stream
 }
 
 # Resolve an approval key or mount source with Capsule's own target logic.
@@ -259,10 +264,10 @@ test_podman_backend_end_to_end() {
       "$3" --build --profile "$4" bash -lc "$5"
   ' bash "$workspace" "$config_file" "$SCRIPT_PATH" \
     "$PROFILE_CAPSULE_DIR" "$check_cmd"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "capsule stdin ok" \
       "the Podman-backed Capsule preserves piped stdin end to end"
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "capsule inner ok" \
       "the Capsule's own engine runs a container end to end"
   else
@@ -330,13 +335,13 @@ test_apple_backend_end_to_end() {
       CAPSULE_CONFIG="$2" CAPSULE_RUNTIME=apple \
       "$3" --build bash -lc "$4"
   ' bash "$workspace" "$config_file" "$SCRIPT_PATH" "$check_cmd"; then
-    assert_file_contains "$LOG_FILE" "capsule stdin ok" \
+    assert_file_contains "$RUN_LOG" "capsule stdin ok" \
       "the Apple Capsule preserves piped stdin end to end"
-    assert_file_contains "$LOG_FILE" "capsule example ok" \
+    assert_file_contains "$RUN_LOG" "capsule example ok" \
       "the Apple Capsule runs as the image user in its workspace"
-    assert_file_contains "$LOG_FILE" "capsule git ok" \
+    assert_file_contains "$RUN_LOG" "capsule git ok" \
       "git accepts the Apple Capsule's root-looking workspace"
-    assert_file_contains "$LOG_FILE" "capsule no engine ok" \
+    assert_file_contains "$RUN_LOG" "capsule no engine ok" \
       "docker fails at once in the Apple Capsule"
   else
     fail "the Apple Capsule runs end to end"
@@ -383,10 +388,10 @@ test_profile_end_to_end() {
       "$3" capsule-profile-sentinel env
   ' bash "$EXAMPLE_PROJECT_DIR" "$config_file" "$SCRIPT_PATH" \
     "$PROFILE_CAPSULE_DIR"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "profile sentinel cli" \
       "a built Docker profile runs its sentinel through --profile"
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "profile sentinel env" \
       "CAPSULE_PROFILES selects the same built Docker profile"
   else
@@ -446,7 +451,7 @@ EOF
   else
     pass "an unbuilt Docker profile is rejected"
   fi
-  assert_file_contains "$LOG_FILE" \
+  assert_file_contains "$RUN_LOG" \
     "capsule build --profile $profile_dir --runtime docker" \
     "the unbuilt profile error gives the exact build command"
   assert_file_not_contains "$command_log" 'compose' \
@@ -502,7 +507,7 @@ test_profile_from_docker_controller_container() {
     /controller/repo/capsule.sh \
     /controller/repo/tests/fixtures/profile-capsule \
     "$host_workspace" "$host_root"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "profile sentinel controller" \
       "a non-Capsule controller runs the selected Docker profile image"
   else
@@ -535,7 +540,7 @@ test_example_project_end_to_end() {
     cd "$1" &&
       CAPSULE_CONFIG="$2" CAPSULE_RUNTIME=docker "$3" --build bash -lc "$4"
   ' bash "$EXAMPLE_PROJECT_DIR" "$config_file" "$SCRIPT_PATH" "$check_cmd"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "capsule example ok" \
       "example project runs end to end through capsule.sh"
   else
@@ -572,7 +577,7 @@ test_custom_compose_end_to_end() {
       "$4" --build bash -lc "$5"
   ' bash "$EXAMPLE_PROJECT_DIR" "$config_file" "$custom_compose" \
     "$SCRIPT_PATH" "$check_cmd"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "custom capsule ok" \
       "custom compose runs end to end through capsule.sh"
   else
@@ -608,7 +613,7 @@ test_custom_compose_build_custom_end_to_end() {
       "$4" --build-custom bash -lc "$5"
   ' bash "$EXAMPLE_PROJECT_DIR" "$config_file" "$custom_compose" \
     "$SCRIPT_PATH" "$check_cmd"; then
-    assert_file_contains "$LOG_FILE" \
+    assert_file_contains "$RUN_LOG" \
       "custom build-only capsule ok" \
       "build-custom runs custom compose end to end through capsule.sh"
   else

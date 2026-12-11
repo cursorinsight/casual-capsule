@@ -36,6 +36,8 @@ jobs:
         uses: ludeeus/action-shellcheck@2.0.0
         with:
           scandir: .
+          # Pinned with SHELLCHECK_VERSION in tests/check_all.sh; bump both.
+          version: v0.12.0
 
   tests:
     name: tests

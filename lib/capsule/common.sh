@@ -41,6 +41,7 @@ BUILD_MODE=""
 BUILD_MODE_FLAG=""
 BUILD_ONLY=0
 NO_CACHE=0
+NO_DOCKER_HOST_WARNING=0
 PRIVATE_HOME=0
 RUNTIME_ARGS=()
 RUNTIME_OPTS=()
@@ -61,6 +62,7 @@ BASE_IMAGE_OVERRIDE=""
 RUNTIME_SELECTION=""
 RUNTIME_BACKEND=""
 HOST_DOCKER=0
+INNER_WORKSPACE=""
 PODMAN_RUN_ARGS=()
 PODMAN_CONTAINER_NAME=""
 PODMAN_SECRET_FILE=""
@@ -192,6 +194,10 @@ initialize_workdir_state() {
   # shellcheck disable=SC2034
   OUTER_CAPSULE_WORKDIR="$original_host_workdir"
   export CAPSULE_WORKDIR="${CAPSULE_WORKDIR:-$(pwd -P)}"
+  # Compose resolves a relative bind source from its own file, not the cwd.
+  if [[ "$CAPSULE_WORKDIR" != /* ]]; then
+    die "CAPSULE_WORKDIR must be an absolute path: $CAPSULE_WORKDIR"
+  fi
   LOCAL_APPROVAL_PATH="$CAPSULE_WORKDIR"
   IN_NESTED_CAPSULE=0
 
@@ -294,13 +300,41 @@ detect_host_id() {
   return 1
 }
 
+# Succeed when a decimal id is 0, including spellings such as "00".
+is_root_id() {
+  case "$1" in
+    ''|*[!0]*) return 1 ;;
+  esac
+}
+
+# Die unless an explicit id is a decimal number. useradd and usermod resolve
+# names and signed numbers too, so "root" or "+0" would get past the 0 check.
+require_decimal_id() {
+  case "$2" in
+    ''|*[!0-9]*) die "$1 must be a decimal number: $2" ;;
+  esac
+}
+
 # Resolve CAPSULE_UID and CAPSULE_GID from env, host id, or defaults.
+#
+# The Capsule's user never takes id 0: UID 0 would make it root and skip the
+# privilege drop, and GID 0 would put it in the root group. An explicit 0 is
+# refused; a detected one, from running capsule as root, gets the default.
 initialize_user_ids() {
   local used_default_ids=0
+  local replaced_root_ids=0
 
   if [[ -n "${CAPSULE_UID:-}" ]]; then
+    require_decimal_id CAPSULE_UID "$CAPSULE_UID"
+    if is_root_id "$CAPSULE_UID"; then
+      die 'CAPSULE_UID must not be 0, because the Capsule user would be root'
+    fi
     export CAPSULE_UID
   elif CAPSULE_UID="$(detect_host_id "$DEFAULT_CAPSULE_UID" "-u")"; then
+    if is_root_id "$CAPSULE_UID"; then
+      CAPSULE_UID="$DEFAULT_CAPSULE_UID"
+      replaced_root_ids=1
+    fi
     export CAPSULE_UID
   else
     export CAPSULE_UID
@@ -308,8 +342,17 @@ initialize_user_ids() {
   fi
 
   if [[ -n "${CAPSULE_GID:-}" ]]; then
+    require_decimal_id CAPSULE_GID "$CAPSULE_GID"
+    if is_root_id "$CAPSULE_GID"; then
+      die 'CAPSULE_GID must not be 0, because the Capsule user would join' \
+        'the root group'
+    fi
     export CAPSULE_GID
   elif CAPSULE_GID="$(detect_host_id "$DEFAULT_CAPSULE_GID" "-g")"; then
+    if is_root_id "$CAPSULE_GID"; then
+      CAPSULE_GID="$DEFAULT_CAPSULE_GID"
+      replaced_root_ids=1
+    fi
     export CAPSULE_GID
   else
     export CAPSULE_GID
@@ -319,6 +362,11 @@ initialize_user_ids() {
   if [[ "$used_default_ids" -eq 1 ]]; then
     warn "cannot detect host UID/GID; using defaults" \
       "(${CAPSULE_UID}:${CAPSULE_GID})"
+  fi
+  if [[ "$replaced_root_ids" -eq 1 ]]; then
+    warn "host UID/GID 0 cannot own the Capsule user; using" \
+      "${CAPSULE_UID}:${CAPSULE_GID} (set CAPSULE_UID and CAPSULE_GID to" \
+      "choose others)"
   fi
 }
 
@@ -332,6 +380,7 @@ initialize_runtime_state() {
   BUILD_MODE="none"
   BUILD_MODE_FLAG=""
   NO_CACHE=0
+  NO_DOCKER_HOST_WARNING=0
   PRIVATE_HOME=0
   RUNTIME_ARGS=()
   RUNTIME_OPTS=()
@@ -344,6 +393,7 @@ initialize_runtime_state() {
   set_runtime_selection "${CAPSULE_RUNTIME:-auto}"
   RUNTIME_BACKEND=""
   HOST_DOCKER=0
+  INNER_WORKSPACE=""
   PODMAN_RUN_ARGS=()
   PODMAN_CONTAINER_NAME=""
   PODMAN_SECRET_FILE=""
@@ -366,6 +416,9 @@ apply_build_option_env() {
   fi
   if env_flag_enabled CAPSULE_NO_CACHE; then
     NO_CACHE=1
+  fi
+  if env_flag_enabled CAPSULE_NO_DOCKER_HOST_WARNING; then
+    NO_DOCKER_HOST_WARNING=1
   fi
 }
 
@@ -392,6 +445,7 @@ Options:
   -r, --remote HOST[:PORT]:/abs/path  Run on a remote Docker host over SSH.
       --runtime podman|docker|apple|auto  Backend (default: auto).
       --host-docker  Bind the host Docker socket into the Capsule.
+      --workspace NAME  Use a separate podman inner engine store keyed NAME.
   -v, --volume HOST:CONTAINER[:OPTIONS]  Bind-mount a host path. Repeatable.
       --build-custom  Build only the configured profile/custom image first.
       --no-cache  Pass --no-cache to build commands run by this script.
@@ -403,6 +457,8 @@ Environment:
   CAPSULE_GID      Container user GID (auto-detected).
   DOCKER_GID       Docker socket GID (auto-detected).
   DOCKER_HOST      Docker daemon endpoint. --remote sets ssh://HOST[:PORT].
+  CAPSULE_EXPECTED_DOCKER_HOST  DOCKER_HOST value to accept without a warning.
+  CAPSULE_NO_DOCKER_HOST_WARNING  Never warn about DOCKER_HOST when true.
   CAPSULE_HOME_HOST_DIR  Host path used by --private-home.
   CAPSULE_HOST_PATH_MAP  Colon-separated container=host path prefixes.
   CAPSULE_BUILD    Enable --build when set to a true value.
@@ -429,26 +485,49 @@ EOF
 }
 
 # Return success when the custom compose file defines services.cli.image.
+# YAML allows any consistent indentation, so the first service key and the
+# first cli field set the levels instead of fixed widths.
 custom_compose_has_cli_image() {
   local compose_file="$1"
 
   awk '
+    function indent_of(line) {
+      match(line, /^ */)
+      return RLENGTH
+    }
     /^[[:space:]]*services:[[:space:]]*$/ {
       in_services = 1
       in_cli = 0
+      service_indent = -1
       next
     }
-    in_services && /^[^[:space:]#]/ {
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ {
+      next
+    }
+    in_services && /^[^[:space:]]/ {
       in_services = 0
       in_cli = 0
     }
-    in_services && /^  [^[:space:]#][^:]*:[[:space:]]*$/ {
-      in_cli = ($0 ~ /^  cli:[[:space:]]*$/)
-      next
+    in_services {
+      indent = indent_of($0)
+      if (service_indent < 0) {
+        service_indent = indent
+      }
+      if (indent <= service_indent) {
+        in_cli = (indent == service_indent && $0 ~ /^ *cli:[[:space:]]*$/)
+        field_indent = -1
+        next
+      }
     }
-    in_cli && /^    image:[[:space:]]*[^[:space:]#]+/ {
-      found = 1
-      exit 0
+    in_cli {
+      if (field_indent < 0) {
+        field_indent = indent
+      }
+      if (indent == field_indent &&
+          $0 ~ /^ *image:[[:space:]]*[^[:space:]#]+/) {
+        found = 1
+        exit 0
+      }
     }
     END {
       exit(found ? 0 : 1)
@@ -566,6 +645,23 @@ set_runtime_selection() {
   esac
 }
 
+# Record the named inner engine store for a podman Capsule. The name ends up
+# in a volume name, so it is held to the characters one allows.
+set_inner_workspace() {
+  local name="$1"
+
+  case "$name" in
+    '')
+      die '--workspace requires a NAME'
+      ;;
+    [!A-Za-z0-9]*|*[!A-Za-z0-9_-]*)
+      die "--workspace NAME must start with a letter or digit and hold" \
+        "only letters, digits, '-' and '_': ${name}"
+      ;;
+  esac
+  INNER_WORKSPACE="$name"
+}
+
 # Parse CLI flags and collect runtime arguments.
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -601,11 +697,18 @@ parse_args() {
         shift
         ;;
       --publish)
-        if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
           die '--publish requires HOST[:CONTAINER] port parameter'
         fi
         RUNTIME_OPTS+=(--publish "$2")
         shift 2
+        ;;
+      --publish=*)
+        if [[ -z "${1#--publish=}" ]]; then
+          die '--publish requires HOST[:CONTAINER] port parameter'
+        fi
+        RUNTIME_OPTS+=(--publish "${1#--publish=}")
+        shift
         ;;
       -r|--remote)
         if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
@@ -619,11 +722,18 @@ parse_args() {
         shift
         ;;
       -v|--volume)
-        if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
           die '--volume requires HOST:CONTAINER mount volume spec'
         fi
         RUNTIME_OPTS+=(--volume "$2")
         shift 2
+        ;;
+      --volume=*)
+        if [[ -z "${1#--volume=}" ]]; then
+          die '--volume requires HOST:CONTAINER mount volume spec'
+        fi
+        RUNTIME_OPTS+=(--volume "${1#--volume=}")
+        shift
         ;;
       --runtime)
         if [[ $# -lt 2 ]] || [[ "${2:-}" == -* ]]; then
@@ -638,6 +748,17 @@ parse_args() {
         ;;
       --host-docker)
         HOST_DOCKER=1
+        shift
+        ;;
+      --workspace)
+        if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
+          die '--workspace requires a NAME'
+        fi
+        set_inner_workspace "$2"
+        shift 2
+        ;;
+      --workspace=*)
+        set_inner_workspace "${1#--workspace=}"
         shift
         ;;
       -h|--help)
@@ -844,9 +965,11 @@ run_remote_ssh() {
     ssh_args=(-p "$REMOTE_SSH_PORT")
   fi
 
+  # Keep ssh off stdin: it would drain input meant for the Capsule, or the
+  # rows a caller is still reading.
   # shellcheck disable=SC2029
   ssh "${ssh_args[@]+${ssh_args[@]}}" \
-    "$REMOTE_SSH_DEST" "$remote_cmd" 2>/dev/null || true
+    "$REMOTE_SSH_DEST" "$remote_cmd" </dev/null 2>/dev/null || true
 }
 
 # Detect the Docker socket GID on the remote host.
@@ -1073,6 +1196,35 @@ podman_launcher_reason() {
   fi
 }
 
+# Print the reason the session bus would stop rootless podman, if any. With
+# the systemd cgroup manager, runc and crun ask systemd on that bus for every
+# container's scope, and a bus without systemd, such as one dbus-launch
+# started, fails them with an error that never names the bus. Podman itself
+# switches to cgroupfs when it finds no bus, so only an existing bus is
+# probed, and podman is asked which manager it settled on only after the
+# probe fails.
+podman_session_bus_reason() {
+  local manager=""
+
+  [[ "$(uname -s)" != "Darwin" ]] || return 0
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] &&
+    [[ ! -e "${XDG_RUNTIME_DIR:-}/bus" ]]; then
+    return 0
+  fi
+  command -v busctl >/dev/null 2>&1 || return 0
+  if session_bus_has_systemd; then
+    return 0
+  fi
+
+  manager="$(
+    podman info --format '{{.Host.CgroupManager}}' 2>/dev/null
+  )" || return 0
+  [[ "$manager" == "systemd" ]] || return 0
+
+  printf 'systemd does not answer on the session bus (%s)\n' \
+    "$(session_bus_remedy)"
+}
+
 # Print the reason a path is unusable from a podman machine, if any. The
 # machine shares the user home with its guest, so a workspace outside it has
 # no path the VM can resolve.
@@ -1209,6 +1361,10 @@ resolve_runtime_backend() {
   fi
 
   if [[ -z "$reason" ]]; then
+    reason="$(podman_session_bus_reason)"
+  fi
+
+  if [[ -z "$reason" ]]; then
     RUNTIME_BACKEND="podman"
     return
   fi
@@ -1223,6 +1379,37 @@ resolve_runtime_backend() {
   fi
 
   RUNTIME_BACKEND="docker"
+}
+
+# Print the endpoint of the Docker context in effect when DOCKER_HOST is not
+# set, or nothing. With DOCKER_HOST set, Docker would report it instead.
+docker_context_endpoint() {
+  command -v docker >/dev/null 2>&1 || return 0
+  env -u DOCKER_HOST docker context inspect \
+    --format '{{(index .Endpoints "docker").Host}}' 2>/dev/null || true
+}
+
+# Warn when an inherited endpoint can silently select another Docker daemon.
+# Docker prefers DOCKER_HOST over DOCKER_CONTEXT, so a context does not hide
+# it. A private inner engine is pinned over any inherited endpoint, and an
+# endpoint equal to the context's, such as the default socket under the
+# default context, selects no other daemon. Users who set DOCKER_HOST on
+# purpose can name its value in CAPSULE_EXPECTED_DOCKER_HOST, which still
+# warns about a leftover pointing anywhere else, or turn the warning off with
+# CAPSULE_NO_DOCKER_HOST_WARNING.
+warn_docker_host_override() {
+  [[ -n "${DOCKER_HOST:-}" && -z "$REMOTE_HOST" ]] || return 0
+  [[ "$DOCKER_TARGET_SCOPE" != "local" ]] || return 0
+  [[ "$DOCKER_HOST" != "unix://${CAPSULE_HOST_SOCKET}" ]] || return 0
+  [[ "$NO_DOCKER_HOST_WARNING" -eq 0 ]] || return 0
+  [[ "$DOCKER_HOST" != "${CAPSULE_EXPECTED_DOCKER_HOST:-}" ]] || return 0
+  [[ "$DOCKER_HOST" != "$(docker_context_endpoint)" ]] || return 0
+
+  warn 'DOCKER_HOST is set; Docker may use a different daemon with different' \
+    'workspace paths, images, and home volumes (including agent logins and' \
+    'sessions). Unset DOCKER_HOST if unintended, or set' \
+    'CAPSULE_EXPECTED_DOCKER_HOST to the same value if deliberate; for' \
+    'remote runs, use --remote HOST:/absolute/workdir.'
 }
 
 # Return the image tag the podman backend builds and runs.
@@ -1277,11 +1464,14 @@ podman_container_name() {
 #
 # It is keyed on the workspace path, so every project gets its own images,
 # volumes and containers, and two projects never share an engine's storage.
+# --workspace NAME keys a further store on the same path; as a flag it wins
+# over CAPSULE_INNER_VOLUME.
 podman_inner_volume() {
   local workspace_name=""
   local namespace=""
+  local store=""
 
-  if [[ -n "${CAPSULE_INNER_VOLUME:-}" ]]; then
+  if [[ -n "${CAPSULE_INNER_VOLUME:-}" ]] && [[ -z "$INNER_WORKSPACE" ]]; then
     printf '%s\n' "$CAPSULE_INNER_VOLUME"
     return
   fi
@@ -1291,31 +1481,86 @@ podman_inner_volume() {
   if [[ -n "$PROFILE_NAMESPACE" ]]; then
     namespace="-${PROFILE_NAMESPACE}"
   fi
+  if [[ -n "$INNER_WORKSPACE" ]]; then
+    store="-${INNER_WORKSPACE}"
+  fi
 
-  printf 'capsule-inner-%s%s-%s\n' \
+  printf 'capsule-inner-%s%s-%s%s\n' \
     "${workspace_name:-workspace}" \
     "$namespace" \
-    "$(path_token "$CAPSULE_HOST_WORKDIR")"
+    "$(path_token "$CAPSULE_HOST_WORKDIR")" \
+    "$store"
+}
+
+# Print the host directory for the launcher's per-run files. A macOS podman
+# machine shares HOME, not arbitrary host cache paths.
+podman_runtime_dir() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '%s\n' "$HOME/.cache/capsule/runtime"
+  elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/capsule/runtime"
+  else
+    printf '%s\n' "$XDG_RUNTIME_DIR/capsule"
+  fi
+}
+
+# Refuse to start on an inner engine volume a running Capsule uses. Each
+# Capsule runs an engine of its own and keeps its runtime state private, so a
+# second engine on the volume takes the first one's running containers for
+# leftovers of a reboot and resets them.
+#
+# Checking alone leaves a gap until the first container appears, so the
+# launcher also holds a lock on the volume, on fd 8, for as long as its
+# Capsule runs. It is taken after the last podman query, so no engine helper
+# can inherit it. macOS has no flock(1); there the check applies alone.
+claim_podman_inner_volume() {
+  local volume=""
+  local lock_dir=""
+
+  refuse_used_podman_inner_volume
+  volume="$(podman_inner_volume)"
+  command -v flock >/dev/null 2>&1 || return 0
+  lock_dir="$(podman_runtime_dir)"
+  mkdir -p "$lock_dir"
+  chmod 700 "$lock_dir"
+  exec 8>"${lock_dir}/inner-${volume//[!A-Za-z0-9_.-]/_}.lock"
+  if ! flock -n 8; then
+    refuse_shared_inner_volume 'another Capsule' "$volume"
+  fi
+}
+
+# Explain why this Capsule cannot share the volume, and the ways around it.
+# Die when a running container uses this workspace's inner engine volume.
+refuse_used_podman_inner_volume() {
+  local volume=""
+  local holders=""
+  local newline=$'\n'
+
+  volume="$(podman_inner_volume)"
+  if ! holders="$(podman ps --filter "volume=${volume}" \
+    --format '{{.Names}}')"; then
+    die "cannot check whether a running Capsule uses ${volume}"
+  fi
+  if [[ -n "$holders" ]]; then
+    refuse_shared_inner_volume "${holders//$newline/, }" "$volume"
+  fi
+}
+
+refuse_shared_inner_volume() {
+  die "${1} already runs on inner engine volume ${2}, and a second" \
+    "engine would reset its containers; use --workspace NAME for a" \
+    "separate store, --runtime docker, or CAPSULE_INNER_VOLUME"
 }
 
 # Write the GitHub token where podman can mount it as a runtime secret.
 configure_podman_secret() {
-  local cache_home="${XDG_CACHE_HOME:-$HOME/.cache}"
   local secret_dir=""
 
   if [[ -z "${GITHUB_API_TOKEN:+set}" ]]; then
     return
   fi
 
-  # A macOS podman machine shares HOME, not arbitrary host cache paths.
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    secret_dir="$HOME/.cache/capsule/runtime"
-  elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-    secret_dir="$cache_home/capsule/runtime"
-  else
-    secret_dir="$XDG_RUNTIME_DIR/capsule"
-  fi
-
+  secret_dir="$(podman_runtime_dir)"
   mkdir -p "$secret_dir"
   chmod 700 "$secret_dir"
   PODMAN_SECRET_FILE="${secret_dir}/github_api_token.$$"
@@ -1543,6 +1788,11 @@ run_podman_backend() {
   configure_podman_secret
   trap cleanup_runtime_state EXIT INT TERM
 
+  # A Capsule on the inner volume would refuse this one only after the
+  # build, so refuse before spending the time; the lock comes before run.
+  if [[ "$BUILD_ONLY" -ne 1 && "$BUILD_MODE" != "none" ]]; then
+    refuse_used_podman_inner_volume
+  fi
   if [[ "$BUILD_MODE" == "all" ]]; then
     mise_version="$(fetch_mise_version)"
     run_image_build podman "$mise_version"
@@ -1558,7 +1808,8 @@ run_podman_backend() {
 
   require_podman_image
   build_podman_run_args
-  podman "${PODMAN_RUN_ARGS[@]}" || exit_code=$?
+  claim_podman_inner_volume
+  podman "${PODMAN_RUN_ARGS[@]}" 8>&- || exit_code=$?
 
   cleanup_runtime_state
   return "$exit_code"
@@ -1999,8 +2250,13 @@ main() {
   configure_custom_compose
   validate_build_mode
   resolve_runtime_backend
+  if [[ -n "$INNER_WORKSPACE" && "$RUNTIME_BACKEND" != "podman" ]]; then
+    warn "--workspace only selects a podman store; ignoring it on the" \
+      "${RUNTIME_BACKEND} backend"
+  fi
   if [[ "$RUNTIME_BACKEND" == "docker" ]]; then
     configure_docker_target
+    warn_docker_host_override
   fi
   if [[ "$BUILD_ONLY" -ne 1 ]]; then
     initialize_capsule_config

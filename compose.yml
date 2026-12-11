@@ -24,7 +24,7 @@ services:
       - CAPSULE_HOME_HOST_DIR=${CAPSULE_HOME_HOST_DIR:-}
       - CAPSULE_HOST_WORKDIR=${CAPSULE_HOST_WORKDIR:-}
       # support proper ANSI coloring in apps:
-      - TERM=${TERM}
+      - TERM=${TERM:-}
       - TERM_PROGRAM=${TERM_PROGRAM:-}
     working_dir: /home/workspace
     restart: "no"

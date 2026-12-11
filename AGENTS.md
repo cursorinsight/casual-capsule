@@ -59,6 +59,8 @@ Assisted-by: Copilot:claude-sonnet-4.6
 6. Handle Linux and macOS Docker socket GID differences.
 7. Capsule resolves UID/GID via `id -u` / `id -g`.
    `CAPSULE_UID` / `CAPSULE_GID` override. Fallback: `1000:100`.
+   The Capsule user never gets UID 0 or primary GID 0: a detected 0
+   uses the fallback, and an explicit 0 or non-decimal value is refused.
 8. `docker/entrypoint.sh` adjusts UID/GID, Docker socket group,
    and home ownership, then drops privileges.
 9. Keep baseline image tools: `rg`, `fd`, `jq`, `shellcheck`,
@@ -76,13 +78,17 @@ Assisted-by: Copilot:claude-sonnet-4.6
 - `compose.github-token.yml`: Optional build and runtime GitHub token secret;
   the CLI includes this override only when `GITHUB_API_TOKEN` is nonempty.
 - `Makefile`: Help, lint/check, and test entry points.
+- `.github/workflows/ci.yml`: CI for lint, all suites on the host and inside
+  Docker- and podman-backed Capsules, a tokenless Compose image build, and
+  the fast suite under macOS Bash 3.2 with Apple container host checks.
 - `bin/capsule`: User-facing command dispatcher. Omitting a subcommand keeps
   the legacy run behavior.
 - `capsule.sh`: Backward-compatible wrapper for `bin/capsule`.
 - `lib/capsule/common.sh`: Shared run, build, list, backend, and host-path
   logic.
 - `lib/capsule/podman.sh`: Shared rootless UID/GID capacity checks for the
-  launcher, doctor, E2E tests, and CI.
+  launcher, doctor, E2E tests, and CI, and the session bus probe the
+  launcher and doctor share.
 - `lib/capsule/apple.sh`: Shared Apple container host checks (macOS, Apple
   silicon, running service) for the launcher, list, doctor, and E2E tests.
 - `lib/capsule/dns.sh`: DNS servers the apple and podman backends pass to
@@ -110,6 +116,8 @@ Assisted-by: Copilot:claude-sonnet-4.6
   buildx, and the Engine when `CAPSULE_WITH_DOCKERD=1`.
 - `docker/mise.sh`: Activates `mise` and Bash completions for
   interactive shells.
+- `docker/compose-nvidia.yml`: Compose override that reserves all NVIDIA
+  GPUs; added when a profile sets `gpu = "all"`.
 - `tests/check_all.sh`: Repo-wide lint/check script.
 - `tests/suite_fast.sh`: Fast Bash contract tests.
 - `tests/suite_e2e.sh`: Docker- and podman-backed end-to-end tests;
@@ -118,3 +126,5 @@ Assisted-by: Copilot:claude-sonnet-4.6
 - `tests/test_all.sh`: Runs fast then e2e suites.
 - `tests/lib/harness.sh`: Shared pass/fail/skip reporting, assertions, and
   summary for the suites and `check_all.sh`.
+- `tests/fixtures/`: Example project, custom-Compose Capsule, test profile,
+  and storage-capability probe used by the suites.

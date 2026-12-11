@@ -53,8 +53,8 @@ _capsule() {
 
   if ((COMP_CWORD == 1)); then
     values='run build list doctor dr completion -b --build -p --private-home
-      --profile --publish -r --remote --runtime --host-docker -v --volume
-      --build-custom --no-cache -h --help --'
+      --profile --publish -r --remote --runtime --host-docker --workspace
+      -v --volume --build-custom --no-cache -h --help --'
     # Intentional word splitting for completion candidates.
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$values" -- "$cur"))
@@ -77,7 +77,7 @@ _capsule() {
       done < <(compgen -d -- "$cur")
       return
       ;;
-    --remote|--publish|--volume)
+    --remote|--publish|--volume|--workspace)
       return
       ;;
   esac
@@ -85,8 +85,8 @@ _capsule() {
   case "$command" in
     run)
       options='-b --build -p --private-home --profile --publish -r --remote
-        --runtime --host-docker -v --volume --build-custom --no-cache
-        -h --help --'
+        --runtime --host-docker --workspace -v --volume --build-custom
+        --no-cache -h --help --'
       ;;
     build)
       options='--all --custom --no-cache --profile -r --remote --runtime
@@ -103,8 +103,8 @@ _capsule() {
       ;;
     *)
       options='-b --build -p --private-home --profile --publish -r --remote
-        --runtime --host-docker -v --volume --build-custom --no-cache
-        -h --help --'
+        --runtime --host-docker --workspace -v --volume --build-custom
+        --no-cache -h --help --'
       ;;
   esac
 
@@ -153,6 +153,7 @@ _capsule_run_arguments() {
     '(-r --remote)'{-r,--remote}'[run remotely]:remote target:' \
     '--runtime[select runtime]:runtime:(auto docker podman apple)' \
     '--host-docker[bind the host Docker socket]' \
+    '--workspace[use a separate podman engine store]:store name:' \
     '(-v --volume)'{-v,--volume}'[mount a volume]:volume mapping:' \
     '--build-custom[build custom image before running]' \
     '--no-cache[disable build cache]' \
@@ -278,6 +279,7 @@ complete -c capsule -n '__fish_capsule_using_run' -s r -l remote -r
 complete -c capsule -n '__fish_capsule_using_run' -l runtime -r \
   -a 'auto docker podman apple'
 complete -c capsule -n '__fish_capsule_using_run' -l host-docker
+complete -c capsule -n '__fish_capsule_using_run' -l workspace -r
 complete -c capsule -n '__fish_capsule_using_run' -s v -l volume -r
 complete -c capsule -n '__fish_capsule_using_run' -l build-custom
 complete -c capsule -n '__fish_capsule_using_run' -l no-cache

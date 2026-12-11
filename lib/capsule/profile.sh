@@ -308,12 +308,13 @@ profile_array_contains() {
 validate_profile_fragment() {
   local fragment="$1"
 
-  if printf '%s' "$fragment" | grep -Eiq \
-    '^[[:space:]]*FROM([[:space:]]|$)'; then
+  # Feed grep a here-string, not a pipe: grep -q exits at the first match,
+  # and under pipefail the writer's SIGPIPE would then pass a large fragment.
+  if grep -Eiq '^[[:space:]]*FROM([[:space:]]|$)' <<<"$fragment"; then
     profile_parse_error 'Dockerfile content must not contain FROM'
   fi
-  if printf '%s' "$fragment" | grep -Eiq \
-    '^[[:space:]]*#[[:space:]]*(syntax|escape)='; then
+  if grep -Eiq '^[[:space:]]*#[[:space:]]*(syntax|escape)=' \
+    <<<"$fragment"; then
     profile_parse_error 'Dockerfile content must not contain parser directives'
   fi
 }
@@ -1033,6 +1034,8 @@ write_profile_environment() {
   local escaped=""
   local quote="'"
   local escaped_quote="\\'"
+  local backslash="\\"
+  local char=""
 
   if [[ -z "$PROFILE_ENV_FILE" ]]; then
     initialize_profile_environment
@@ -1044,6 +1047,25 @@ write_profile_environment() {
     (
       set +x
       printf '%s=%s\n' "$target" "$value" >>"$PROFILE_ENV_FILE"
+    )
+    return
+  fi
+
+  # Compose reads a backslash before a single quote as an escape, so these
+  # values use double quotes. A loop avoids replacement-string differences
+  # between Bash versions.
+  if [[ "$value" == *"$backslash" || "$value" == *"$backslash$quote"* ]]; then
+    while [[ -n "$value" ]]; do
+      char="${value:0:1}"
+      value="${value:1}"
+      case "$char" in
+        "\\"|'"'|'$') escaped+="\\$char" ;;
+        *) escaped+="$char" ;;
+      esac
+    done
+    (
+      set +x
+      printf '%s="%s"\n' "$target" "$escaped" >>"$PROFILE_ENV_FILE"
     )
     return
   fi

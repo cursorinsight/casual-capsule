@@ -131,23 +131,6 @@ check_podman_engine() {
   pass 'this account has at least 65536 subordinate UIDs and GIDs'
 }
 
-# Name why the session bus is unusable, so the remedy fits the cause. A
-# desktop dbus-launch leaves an address in /tmp that has no systemd on it,
-# and that address overrides the working default.
-session_bus_remedy() {
-  local runtime_bus="${XDG_RUNTIME_DIR:-}/bus"
-  local address="${DBUS_SESSION_BUS_ADDRESS:-}"
-
-  if [[ -e "$runtime_bus" ]] && [[ -n "$address" ]] &&
-    [[ "$address" != "unix:path=${runtime_bus}"* ]]; then
-    printf 'DBUS_SESSION_BUS_ADDRESS skips %s; unset it or point it there\n' \
-      "$runtime_bus"
-    return 0
-  fi
-
-  printf '%s\n' 'install dbus-user-session, then log out and back in'
-}
-
 # Check the bus the container runtime resolves. This is not the socket
 # systemd's own tools use: "systemctl --user" and "systemd-run --user" reach
 # the user manager through $XDG_RUNTIME_DIR/systemd/private and answer even
@@ -159,9 +142,7 @@ check_session_bus() {
     return 0
   fi
 
-  if busctl --user call org.freedesktop.systemd1 \
-    /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping \
-    >/dev/null 2>&1; then
+  if session_bus_has_systemd; then
     pass 'systemd answers on the session bus'
     return 0
   fi
@@ -171,10 +152,32 @@ check_session_bus() {
   return 1
 }
 
-# Check the cgroup setup rootless podman drives containers through.
-check_podman_cgroups() {
-  local uid=""
-  local controllers=""
+# Check what podman's cgroup manager needs from systemd. Under cgroupfs,
+# podman asks systemd for nothing, whether containers.conf chose it or podman
+# fell back to it for want of a session bus, so the bus and scope checks
+# would fail a host that runs containers. The fallback still leaves resource
+# limits unenforced and warns on every podman command, so it keeps the bus
+# remedy. Podman reports the fallback only in a warning; if that wording
+# changes, the fallback passes like a chosen cgroupfs.
+check_podman_systemd() {
+  local newline=$'\n'
+  local output=""
+  local manager=""
+
+  output="$(podman info --format '{{.Host.CgroupManager}}' 2>&1 || true)"
+  manager="${output##*"$newline"}"
+
+  if [[ "$manager" == "cgroupfs" ]]; then
+    if [[ "$output" == *'Falling back to --cgroup-manager=cgroupfs'* ]]; then
+      warn 'podman finds no session bus and falls back to cgroupfs' \
+        "$(session_bus_remedy)"
+    else
+      pass 'podman uses cgroupfs, so it needs no systemd session bus'
+    fi
+    return 0
+  fi
+
+  check_session_bus || return 1
 
   if have systemd-run &&
     ! systemd-run --user --scope --quiet true >/dev/null 2>&1; then
@@ -182,6 +185,12 @@ check_podman_cgroups() {
       'log in through a real session; su and sudo -u create none'
     return 1
   fi
+}
+
+# Check the cgroup controllers rootless podman drives containers through.
+check_podman_cgroups() {
+  local uid=""
+  local controllers=""
 
   uid="$(id -u)"
   controllers="/sys/fs/cgroup/user.slice/user-${uid}.slice"
@@ -236,8 +245,13 @@ check_podman_linger() {
 
 # Check what a podman machine needs on macOS.
 check_podman_machine() {
-  if ! podman machine list --format '{{.Running}}' 2>/dev/null |
-    grep -q true; then
+  local running=""
+
+  # Capture before matching: under pipefail, grep -q stopping at its first
+  # match would fail the pipeline while podman is still writing.
+  running="$(podman machine list --format '{{.Running}}' 2>/dev/null)" ||
+    running=''
+  if ! grep -q true <<<"$running"; then
     fail 'no podman machine is running' \
       'run: podman machine init && podman machine start'
     return 1
@@ -269,7 +283,7 @@ check_podman() {
     check_podman_machine || return 0
     check_vm_dns 'podman Capsules' 'podman machine' || return 0
   else
-    check_session_bus || return 0
+    check_podman_systemd || return 0
     check_podman_cgroups || return 0
     check_podman_linger
   fi
@@ -308,6 +322,7 @@ check_vm_dns() {
 # hosts print nothing for it.
 check_apple() {
   local major=""
+  local properties=""
 
   [[ "$(uname -s)" == "Darwin" ]] || return 0
   section 'Apple container backend (opt-in: --runtime apple)'
@@ -334,8 +349,10 @@ check_apple() {
 
   # Homebrew installs leave this unset, and every VM, builds included, then
   # fails with "default kernel not configured".
-  if ! container system property list --format json 2>/dev/null |
-    grep -q '"binaryPath" *: *"[^"]'; then
+  # Capture first, as for podman machine list above.
+  properties="$(container system property list --format json \
+    2>/dev/null)" || properties=''
+  if ! grep -q '"binaryPath" *: *"[^"]' <<<"$properties"; then
     warn 'no Linux kernel appears to be configured for container VMs' \
       'run: container system kernel set --recommended'
     return 0

@@ -52,6 +52,7 @@ unset CAPSULE_INNER_DIR
 unset CAPSULE_ENGINE_DIR
 unset CAPSULE_IMAGE
 unset CAPSULE_INNER_ENGINE
+unset CAPSULE_INNER_VOLUME
 unset CAPSULE_MEMORY
 unset CAPSULE_CPUS
 unset CAPSULE_DNS
@@ -69,8 +70,12 @@ unset DOCKER_GID
 unset DOCKER_CONFIG
 unset DOCKER_CONTEXT
 unset DOCKER_HOST
+unset CAPSULE_EXPECTED_DOCKER_HOST
+unset CAPSULE_NO_DOCKER_HOST_WARNING
 unset GITHUB_API_TOKEN
 unset CAPSULE_REQUIRE_HOST_DOCKER
+# The launcher probes any session bus it finds, so keep the host's out.
+unset DBUS_SESSION_BUS_ADDRESS
 
 # Succeed when a directory's mount lets mocks run and honors file
 # capabilities. macOS has no findmnt, and its temporary directory has
@@ -101,6 +106,7 @@ TEST_TMPDIR="$(CDPATH='' cd -- "$TEST_TMPDIR" && pwd -P)"
 trap 'rm -rf "$TEST_TMPDIR"' EXIT
 export XDG_CACHE_HOME="$TEST_TMPDIR/cache"
 export XDG_CONFIG_HOME="$TEST_TMPDIR/config"
+export XDG_RUNTIME_DIR="$TEST_TMPDIR/run"
 PROFILE_CACHE_DIR="$XDG_CACHE_HOME/capsule/profiles"
 
 # shellcheck disable=SC1091
@@ -115,7 +121,11 @@ make_mock_bin() {
 set -euo pipefail
 
 if [[ "${1:-}" == "context" ]] && [[ "${2:-}" == "inspect" ]]; then
-  if [[ -n "${MOCK_CONTEXT_HOST:-}" ]]; then
+  # Real Docker reports a set DOCKER_HOST as the context's endpoint.
+  if [[ -n "${MOCK_CONTEXT_FOLLOWS_DOCKER_HOST:-}" ]] &&
+    [[ -n "${DOCKER_HOST:-}" ]]; then
+    printf '%s\n' "$DOCKER_HOST"
+  elif [[ -n "${MOCK_CONTEXT_HOST:-}" ]]; then
     printf '%s\n' "$MOCK_CONTEXT_HOST"
   fi
   exit 0
@@ -299,6 +309,11 @@ if [[ "${1:-}" == "info" ]]; then
   if [[ -n "${MOCK_PODMAN_INFO_FAIL:-}" ]]; then
     exit 1
   fi
+  if [[ "$*" == *CgroupManager* ]]; then
+    printf 'PODMAN_CGROUP_QUERY=1\n' >>"${MOCK_LOG:-/dev/null}"
+    printf '%s\n' "${MOCK_PODMAN_CGROUP_MANAGER:-systemd}"
+    exit 0
+  fi
   printf '%s\n' "${MOCK_PODMAN_INFO:-true ${MOCK_PODMAN_RUNTIME:-crun}}"
   printf 'uid %s\ngid %s\n' \
     "${MOCK_PODMAN_UID_COUNT:-65537}" "${MOCK_PODMAN_GID_COUNT:-65537}"
@@ -324,6 +339,23 @@ if [[ "${1:-}" == "image" ]] && [[ "${2:-}" == "exists" ]]; then
 fi
 
 printf 'PODMAN_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+# Report whether the launcher leaked its inner volume lock into the Capsule's
+# podman, and whether it still holds that lock while the Capsule runs.
+if [[ "${1:-}" == "run" ]]; then
+  if { : >&8; } 2>/dev/null; then
+    printf 'PODMAN_LOCK_FD_INHERITED\n' >>"$MOCK_LOG"
+  fi
+  if [[ -n "${MOCK_PODMAN_LOCK_FILE:-}" ]]; then
+    lock_status=0
+    flock -n -E 75 "$MOCK_PODMAN_LOCK_FILE" true 2>/dev/null ||
+      lock_status=$?
+    case "$lock_status" in
+      0) printf 'PODMAN_LOCK=free\n' >>"$MOCK_LOG" ;;
+      75) printf 'PODMAN_LOCK=held\n' >>"$MOCK_LOG" ;;
+      *) printf 'PODMAN_LOCK=error\n' >>"$MOCK_LOG" ;;
+    esac
+  fi
+fi
 if [[ "${1:-}" == save ]]; then
   [[ "${MOCK_SAVE_FAIL:-0}" -eq 0 ]] || exit 1
   output=""
@@ -433,9 +465,15 @@ fi
 printf '2024.1.0\n'
 EOF
 
+  cat >"$dir/busctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'BUSCTL_CALL=%s\n' "$*" >>"${MOCK_LOG:-/dev/null}"
+exit "${MOCK_BUSCTL_EXIT:-0}"
+EOF
+
   chmod +x "$dir/capsule-docker"
   chmod +x "$dir/docker" "$dir/podman" "$dir/stat" "$dir/uname" "$dir/ls" \
-    "$dir/id" "$dir/curl" "$dir/ssh" "$dir/container"
+    "$dir/id" "$dir/curl" "$dir/ssh" "$dir/container" "$dir/busctl"
 }
 
 run_capsule() {
@@ -572,6 +610,27 @@ test_command_layout() {
   else
     fail "the legacy capsule-doctor.sh entry point is removed"
   fi
+}
+
+# Verify capsule.sh finds bin/capsule when started through symlinks.
+test_capsule_sh_follows_symlinks() {
+  local tdir="$TEST_TMPDIR/capsule-sh-symlink"
+  local help_file="$tdir/help"
+  local link=""
+  mkdir -p "$tdir/links" "$tdir/bin"
+  ln -s "$SCRIPT_PATH" "$tdir/links/capsule"
+  ln -s ../links/capsule "$tdir/bin/capsule"
+
+  for link in links/capsule bin/capsule; do
+    : >"$help_file"
+    if "$tdir/$link" --help >"$help_file" 2>&1; then
+      pass "capsule.sh runs through the $link symlink"
+    else
+      fail "capsule.sh runs through the $link symlink"
+    fi
+    assert_file_contains "$help_file" 'capsule run' \
+      "capsule.sh shows run help through the $link symlink"
+  done
 }
 
 test_completion_subcommand() {
@@ -771,6 +830,14 @@ test_compose_contract() {
   assert_file_contains "$COMPOSE_PATH" \
     '${CAPSULE_HOME_MOUNT:-home:/home/user}' \
     "compose allows the home mount to be overridden"
+  # Compose warns on every run about an unset variable without a default.
+  # The shell always sets PWD.
+  if grep -vqxF '${PWD}' \
+    < <(grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_PATH"); then
+    fail "compose gives every interpolated variable a default"
+  else
+    pass "compose gives every interpolated variable a default"
+  fi
   assert_file_contains "$COMPOSE_PATH" \
     'privileged: true' \
     "compose permits nested rootless podman during repository tests"
@@ -1265,6 +1332,32 @@ test_publish_and_volume_flags_forward_to_runtime() {
     "publish and volume flags, including read-only mounts, reach compose run"
 }
 
+test_publish_and_volume_equals_forms_forward_to_runtime() {
+  local tdir="$TEST_TMPDIR/runtime-options-equals"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local expected_args=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --publish=8080:80 --publish 8443:443 \
+    --volume=/host/a=b:/data:ro --volume /host/config:/etc/config true
+
+  expected_args="compose -f $COMPOSE_PATH"
+  expected_args="$expected_args run --rm"
+  expected_args="$expected_args --publish 8080:80"
+  expected_args="$expected_args --publish 8443:443"
+  expected_args="$expected_args --volume /host/a=b:/data:ro"
+  expected_args="$expected_args --volume /host/config:/etc/config"
+  expected_args="$expected_args cli true"
+
+  assert_equals \
+    "$expected_args" \
+    "$(value_from_log ARGS "$log_file")" \
+    "--publish=SPEC and --volume=SPEC reach compose run as options"
+}
+
 test_publish_and_volume_env_forward_to_runtime() {
   local tdir="$TEST_TMPDIR/runtime-options-env"
   local mock_bin="$tdir/bin"
@@ -1413,6 +1506,86 @@ test_check_all_reports_skip_reasons() {
     "check_all names a missing shell linter"
 }
 
+# A new ShellCheck release adds warnings, so check_all.sh runs the version
+# CI pins: a local shellcheck of another version gives way to the pinned
+# image, and only without Docker runs anyway, with one warning.
+test_check_all_pins_the_ci_shellcheck_version() {
+  local tdir="$TEST_TMPDIR/check-all-shellcheck-pin"
+  local mock_bin="$tdir/bin"
+  local bare_bin="$tdir/bare-bin"
+  local dir=""
+  local log_file=""
+  local out_file=""
+  local version=""
+  local warnings=""
+
+  version="$(sed -n 's/^readonly SHELLCHECK_VERSION="\(.*\)"$/\1/p' \
+    "$CHECK_ALL_PATH")"
+  if [[ -z "$version" ]]; then
+    fail "check_all pins a ShellCheck version"
+    return
+  fi
+  assert_file_contains "$CI_PATH" "version: v$version" \
+    "CI pins the ShellCheck version check_all pins"
+
+  mkdir -p "$mock_bin" "$bare_bin"
+  for dir in "$mock_bin" "$bare_bin"; do
+    ln -s "$(command -v bash)" "$dir/bash"
+    ln -s "$(command -v dirname)" "$dir/dirname"
+    cat >"$dir/shellcheck" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  printf 'ShellCheck - shell script analysis tool\nversion: %s\n' \
+    "${MOCK_SHELLCHECK_VERSION:?}"
+  exit 0
+fi
+printf 'SHELLCHECK_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+exit "${MOCK_SHELLCHECK_STATUS:-0}"
+EOF
+    chmod +x "$dir/shellcheck"
+  done
+  cat >"$mock_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'DOCKER_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+EOF
+  chmod +x "$mock_bin/docker"
+
+  log_file="$tdir/pinned-log"
+  out_file="$tdir/pinned-out"
+  PATH="$mock_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION="$version" \
+    "$CHECK_ALL_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all runs a local shellcheck of the pinned version"
+  assert_file_not_contains "$log_file" 'koalaman/shellcheck' \
+    "check_all skips the image when the local shellcheck is pinned"
+
+  log_file="$tdir/other-log"
+  out_file="$tdir/other-out"
+  PATH="$mock_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION=0.10.0 \
+    "$CHECK_ALL_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$log_file" "koalaman/shellcheck:v$version" \
+    "check_all runs the pinned image over another local version"
+  assert_file_not_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all leaves another local shellcheck version unused"
+  assert_file_not_contains "$out_file" 'WARN:' \
+    "check_all needs no version warning when the image runs"
+
+  log_file="$tdir/bare-log"
+  out_file="$tdir/bare-out"
+  if PATH="$bare_bin" MOCK_LOG="$log_file" MOCK_SHELLCHECK_VERSION=0.10.0 \
+    MOCK_SHELLCHECK_STATUS=1 "$CHECK_ALL_PATH" >"$out_file" 2>&1; then
+    fail "another local shellcheck version still fails check_all"
+  else
+    pass "another local shellcheck version still fails check_all"
+  fi
+  assert_file_contains "$log_file" 'SHELLCHECK_ARGS=' \
+    "check_all without Docker runs another local shellcheck version"
+  warnings="$(grep -c "WARN: shellcheck is not version $version" \
+    "$out_file" || true)"
+  assert_equals "1" "$warnings" \
+    "check_all warns once that the local shellcheck is not CI's"
+}
+
 # The suites and check_all.sh report through one harness, so a change to the
 # result format or the summary reaches all of them.
 # shellcheck disable=SC2016
@@ -1463,6 +1636,19 @@ test_suites_share_the_harness() {
     "strict harness mode names the skipped check"
 }
 
+# E2E assertions read only the output of the command they check, so a line
+# an earlier case printed, such as "capsule example ok", cannot pass a later
+# case whose Capsule never ran.
+# shellcheck disable=SC2016
+test_e2e_assertions_read_their_own_run() {
+  local e2e="$ROOT_DIR/tests/suite_e2e.sh"
+
+  assert_file_contains "$e2e" '"$@" 2>&1 | tee "$RUN_LOG" | log_stream' \
+    "e2e commands keep their own output apart from the suite log"
+  assert_file_not_contains "$e2e" 'assert_file_contains "$LOG_FILE"' \
+    "e2e assertions do not search the whole suite log"
+}
+
 # Give the doctor a host of its own: a podman that answers rootless, a
 # systemd that grants scopes, and a shellcheck that fails the way a mise
 # shim with no version does.
@@ -1503,6 +1689,13 @@ case "$*" in
       "${MOCK_PODMAN_UID_COUNT:-65537}" "${MOCK_PODMAN_GID_COUNT:-65537}"
     ;;
   *OCIRuntime.Name*) printf 'runc\n' ;;
+  *CgroupManager*)
+    if [[ -n "${MOCK_PODMAN_CGROUP_FALLBACK:-}" ]]; then
+      printf '%s\n' 'level=warning msg="The cgroupv2 manager is set to' \
+        'level=warning msg="Falling back to --cgroup-manager=cgroupfs"' >&2
+    fi
+    printf '%s\n' "${MOCK_PODMAN_CGROUP_MANAGER:-systemd}"
+    ;;
 esac
 exit 0
 EOF
@@ -1614,6 +1807,55 @@ test_doctor_names_a_stale_session_bus() {
   assert_file_contains "$out_file" \
     'install dbus-user-session' \
     "the doctor names the package when no user bus exists at all"
+}
+
+# Under cgroupfs podman asks systemd for nothing, so neither the session bus
+# nor a systemd scope may fail the host. A fallback to cgroupfs for want of a
+# bus still costs enforced limits, so it warns with the bus remedy.
+test_doctor_skips_systemd_checks_under_cgroupfs() {
+  local tdir="$TEST_TMPDIR/doctor-cgroupfs"
+  local bin_dir="$tdir/bin"
+  local out_file="$tdir/out"
+  local mode=""
+  mkdir -p "$tdir"
+  make_doctor_bin "$bin_dir"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$bin_dir/busctl"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$bin_dir/systemd-run"
+  chmod +x "$bin_dir/busctl" "$bin_dir/systemd-run"
+
+  for mode in chosen fallback; do
+    if [[ "$mode" == "chosen" ]]; then
+      PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+        MOCK_PODMAN_CGROUP_MANAGER=cgroupfs \
+        "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+      assert_file_contains "$out_file" \
+        'PASS  podman uses cgroupfs, so it needs no systemd session bus' \
+        "the doctor passes a podman that uses cgroupfs"
+    else
+      PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+        MOCK_PODMAN_CGROUP_MANAGER=cgroupfs MOCK_PODMAN_CGROUP_FALLBACK=1 \
+        "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+      assert_file_contains "$out_file" \
+        'WARN  podman finds no session bus and falls back to cgroupfs' \
+        "the doctor warns when podman falls back to cgroupfs"
+      assert_file_contains "$out_file" 'install dbus-user-session' \
+        "the cgroupfs fallback names the bus remedy"
+    fi
+    assert_file_not_contains "$out_file" 'systemd does not answer' \
+      "cgroupfs ($mode) skips the session bus check"
+    assert_file_not_contains "$out_file" 'will not create a scope' \
+      "cgroupfs ($mode) skips the systemd scope check"
+    assert_file_contains "$out_file" 'podman uses the runc runtime' \
+      "cgroupfs ($mode) goes on to the rest of the podman checks"
+    assert_file_contains "$out_file" ', 0 failed' \
+      "cgroupfs ($mode) leaves the doctor without failures"
+  done
+
+  PATH="$bin_dir" XDG_RUNTIME_DIR="$tdir/run" \
+    "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" \
+    'FAIL  systemd does not answer on the session bus' \
+    "the systemd cgroup manager still needs systemd on the session bus"
 }
 
 test_test_runner_clears_inherited_runtime() {
@@ -1995,6 +2237,17 @@ test_list_labels_implicit_remote_docker_endpoints() {
     "list labels the active remote Docker context"
   assert_file_not_contains "$context_out" 'wrong-local-user' \
     "list avoids local UID lookup for a remote Docker context"
+
+  # Docker prefers DOCKER_HOST, so a local context must not relabel it.
+  DOCKER_HOST=tcp://builder:2376 DOCKER_CONTEXT=local-context \
+    CAPSULE_RUNTIME=docker MOCK_CONTEXT_HOST=unix:///local/docker.sock \
+    MOCK_DOCKER_PS="$docker_ps" MOCK_DOCKER_INSPECT="$docker_inspect" \
+    MOCK_ID_USER=wrong-local-user \
+    run_capsule "$mock_bin" "$log_file" list >"$tdir/both-out"
+  assert_file_contains "$tdir/both-out" 'tcp://builder:2376' \
+    "list labels DOCKER_HOST when it overrides DOCKER_CONTEXT"
+  assert_file_not_contains "$tdir/both-out" 'wrong-local-user' \
+    "list avoids local UID lookup when DOCKER_HOST overrides a context"
 }
 
 test_list_queries_remote_docker_without_workdir_or_approval() {
@@ -2394,6 +2647,53 @@ test_remote_flag_autodetects_docker_gid_over_ssh() {
     "remote gid detection inspects the remote Docker socket"
 }
 
+# Replace the SSH stub with one that drains stdin, as the real client does.
+make_stdin_draining_ssh() {
+  local mock_bin="$1"
+
+  cat >"$mock_bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'SSH_ARGS=%s\n' "$*" >>"${MOCK_LOG:?MOCK_LOG is required}"
+cat >/dev/null
+printf '%s\n' "${MOCK_SSH_OUTPUT:-}"
+EOF
+  chmod +x "$mock_bin/ssh"
+}
+
+test_remote_ssh_lookups_leave_stdin_alone() {
+  local tdir="$TEST_TMPDIR/remote-ssh-stdin"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local out_file="$tdir/out"
+  local docker_ps=$'first-id\tfirst-capsule\t3 days\timage:r\tUp\t\n'
+  docker_ps+=$'second-id\tsecond-capsule\t2 days\timage:r\tUp\t'
+  local docker_inspect=$'CAPSULE_HOST_WORKDIR=/remote/project\n'
+  docker_inspect+='CAPSULE_UID=2000'
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+  make_stdin_draining_ssh "$mock_bin"
+
+  printf 'capsule remote payload\n' |
+    DOCKER_GID="" CAPSULE_EXTRA_APPROVALS="ssh://builder/srv/work" \
+      MOCK_SSH_OUTPUT=7654 MOCK_DOCKER_STDIN_FILE="$tdir/stdin" \
+      run_capsule "$mock_bin" "$log_file" --remote builder:/srv/work cat
+  assert_equals "7654" \
+    "$(value_from_log ENV_DOCKER_GID "$log_file")" \
+    "remote gid detection still reads the SSH answer"
+  assert_file_contains "$tdir/stdin" 'capsule remote payload' \
+    "remote SSH lookups leave piped stdin for the Capsule"
+
+  CAPSULE_RUNTIME=auto MOCK_DOCKER_PS="$docker_ps" \
+    MOCK_DOCKER_INSPECT="$docker_inspect" MOCK_SSH_OUTPUT=remote-user \
+    run_capsule "$mock_bin" "$log_file" \
+    list --remote builder >"$out_file"
+  assert_file_contains "$out_file" 'first-capsule' \
+    "remote list keeps the first Capsule"
+  assert_file_contains "$out_file" 'second-capsule' \
+    "remote list keeps rows after an SSH user lookup"
+}
+
 test_remote_private_home_uses_remote_user_home() {
   local tdir="$TEST_TMPDIR/remote-private-home"
   local mock_bin="$tdir/bin"
@@ -2720,6 +3020,54 @@ EOF
     "custom compose without cli.image reports a clear error"
 }
 
+# Verify the cli.image check follows the file's own YAML indentation.
+test_custom_compose_cli_image_any_indentation() {
+  local tdir="$TEST_TMPDIR/custom-image-indent"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local custom_dir="$tdir/custom"
+  local custom_compose="$custom_dir/compose.yml"
+  mkdir -p "$custom_dir"
+  make_mock_bin "$mock_bin"
+
+  cat >"$custom_compose" <<'EOF'
+services:
+    # Four-space indentation is valid YAML.
+    cli:
+        build:
+            context: ${CAPSULE_CUSTOM_DIR}
+
+        image: indented-capsule:local
+EOF
+  DOCKER_GID=1111 CAPSULE_CUSTOM_COMPOSE="$custom_compose" \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file" || true
+  assert_file_not_contains "$err_file" \
+    "custom compose must define services.cli.image" \
+    "custom compose accepts cli.image with four-space indentation"
+  assert_equals \
+    "compose -f $COMPOSE_PATH -f $custom_compose run --rm cli true" \
+    "$(value_from_log ARGS "$log_file")" \
+    "four-space custom compose reaches the runtime"
+
+  : >"$log_file"
+  cat >"$custom_compose" <<'EOF'
+services:
+    cli:
+        build:
+            image: nested-capsule:local
+EOF
+  if DOCKER_GID=1111 CAPSULE_CUSTOM_COMPOSE="$custom_compose" \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file"; then
+    fail "custom compose rejects an image nested below cli fields"
+  else
+    pass "custom compose rejects an image nested below cli fields"
+  fi
+  assert_file_contains "$err_file" \
+    "custom compose must define services.cli.image" \
+    "a nested image reports the cli.image error"
+}
+
 test_explicit_docker_gid_passthrough() {
   local tdir="$TEST_TMPDIR/explicit"
   local mock_bin="$tdir/bin"
@@ -2855,6 +3203,108 @@ test_uid_gid_fallback_when_id_fails() {
   assert_file_contains "$err_file" \
     "cannot detect host UID/GID" \
     "fallback emits warning to stderr"
+}
+
+# Running capsule as root must not hand the Capsule user a root id, so a
+# detected 0 takes the default while any other detected id is kept.
+test_uid_gid_detected_zero_uses_defaults() {
+  local tdir="$TEST_TMPDIR/uid-detected-zero"
+  local mock_bin="$tdir/bin"
+  local err_file="$tdir/err"
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  DOCKER_GID=1111 MOCK_ID_UID=0 MOCK_ID_GID=0 \
+    run_capsule "$mock_bin" "$tdir/root.log" true 2>"$err_file"
+  assert_equals "1000" \
+    "$(value_from_log ENV_CAPSULE_UID "$tdir/root.log")" \
+    "a detected UID 0 falls back to 1000"
+  assert_equals "100" \
+    "$(value_from_log ENV_CAPSULE_GID "$tdir/root.log")" \
+    "a detected GID 0 falls back to 100"
+  assert_file_contains "$err_file" \
+    'host UID/GID 0 cannot own the Capsule user; using 1000:100' \
+    "a detected root id is replaced with a warning"
+
+  DOCKER_GID=1111 MOCK_ID_UID=501 MOCK_ID_GID=00 \
+    run_capsule "$mock_bin" "$tdir/group.log" true 2>"$err_file"
+  assert_equals "501" \
+    "$(value_from_log ENV_CAPSULE_UID "$tdir/group.log")" \
+    "a detected GID 0 alone keeps the detected UID"
+  assert_equals "100" \
+    "$(value_from_log ENV_CAPSULE_GID "$tdir/group.log")" \
+    "a detected GID spelled 00 also falls back to 100"
+  assert_file_contains "$err_file" 'using 501:100' \
+    "the warning names the ids Capsule uses instead"
+}
+
+test_uid_gid_explicit_zero_is_refused() {
+  local tdir="$TEST_TMPDIR/uid-explicit-zero"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local setting=""
+  local name=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for setting in CAPSULE_UID=0 CAPSULE_GID=0 CAPSULE_UID=00 CAPSULE_GID=000; do
+    name="${setting%%=*}"
+    : >"$log_file"
+    if (
+      export "$name=${setting#*=}"
+      DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" true
+    ) 2>"$err_file"; then
+      fail "$setting is refused"
+    else
+      pass "$setting is refused"
+    fi
+    assert_file_contains "$err_file" "capsule: error: $name must not be 0" \
+      "$setting reports a clear error"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "$setting never reaches Compose"
+  done
+}
+
+# useradd and usermod resolve names and signed numbers, so "root" and "+0"
+# would reach id 0 past the check for a literal 0.
+test_uid_gid_must_be_decimal() {
+  local tdir="$TEST_TMPDIR/uid-decimal"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local settings=(
+    CAPSULE_UID=+0 CAPSULE_GID=-0 CAPSULE_UID=root CAPSULE_GID=root
+    'CAPSULE_UID= 0' CAPSULE_GID=1e3
+  )
+  local setting=""
+  local name=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for setting in "${settings[@]}"; do
+    name="${setting%%=*}"
+    : >"$log_file"
+    if (
+      export "$name=${setting#*=}"
+      DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" true
+    ) 2>"$err_file"; then
+      fail "$setting is refused"
+    else
+      pass "$setting is refused"
+    fi
+    assert_file_contains "$err_file" \
+      "capsule: error: $name must be a decimal number" \
+      "$setting asks for a decimal number"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "$setting never reaches Compose"
+  done
+
+  : >"$log_file"
+  CAPSULE_UID=0501 CAPSULE_GID=20 DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file" || true
+  assert_equals "0501" "$(value_from_log ENV_CAPSULE_UID "$log_file")" \
+    "a decimal id with a leading zero is still accepted"
 }
 
 test_explicit_uid_gid_passthrough() {
@@ -3036,6 +3486,29 @@ test_nested_capsule_uses_host_workdir() {
     "nested capsule forwards host-visible nested workdir"
 }
 
+test_relative_workdir_is_rejected() {
+  local tdir="$TEST_TMPDIR/relative-workdir"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+  : >"$log_file"
+
+  # Compose would resolve the source from compose.yml, not from the cwd.
+  if DOCKER_GID=1111 CAPSULE_WORKDIR=../project \
+    run_capsule "$mock_bin" "$log_file" true 2>"$err_file"; then
+    fail "a relative CAPSULE_WORKDIR is rejected"
+  else
+    pass "a relative CAPSULE_WORKDIR is rejected"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_WORKDIR must be an absolute path: ../project' \
+    "the relative workdir error names the value"
+  assert_file_not_contains "$log_file" 'ARGS=' \
+    "a relative workdir never reaches Compose"
+}
+
 test_nested_docker_uses_private_engine_paths() {
   local kind=""
   setup_mock_case nested-private-engine
@@ -3047,7 +3520,9 @@ test_nested_docker_uses_private_engine_paths() {
       CAPSULE_WORKDIR=/home/workspace/project/subdir \
       CAPSULE_HOST_WORKDIR=/outer/workspace \
       CAPSULE_HOST_SOCKET="$CASE_DIR/no-host-socket" \
-      run_capsule "$CASE_BIN" "$CASE_LOG" true
+      run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"
+    assert_file_not_contains "$CASE_ERR" 'DOCKER_HOST is set' \
+      "$kind does not warn about the endpoint Capsule pins itself"
     assert_equals /home/workspace/project/subdir \
       "$(value_from_log ENV_CAPSULE_HOST_WORKDIR "$CASE_LOG")" \
       "$kind uses launcher-visible workspace paths through Docker API"
@@ -3227,6 +3702,180 @@ test_nested_private_home_requires_host_visible_home_dir() {
     "nested private-home reports a clear host-path error"
 }
 
+test_inherited_docker_host_warns_without_changing_endpoint() {
+  local tdir="$TEST_TMPDIR/docker-host-warning"
+  local mock_bin="$tdir/bin"
+  local operation=""
+  local log_file=""
+  local err_file=""
+  local endpoint='tcp://user:synthetic-password@other-host:2375'
+  make_mock_bin "$mock_bin"
+
+  for operation in run build; do
+    log_file="$tdir/$operation.log"
+    err_file="$tdir/$operation.err"
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+      run_capsule "$mock_bin" "$log_file" "$operation" \
+      --runtime docker 2>"$err_file"
+
+    assert_file_contains "$err_file" \
+      'DOCKER_HOST is set; Docker may use a different daemon' \
+      "$operation warns about an inherited Docker endpoint"
+    assert_file_contains "$err_file" 'workspace paths, images, and home' \
+      "$operation explains the daemon's separate workspace and state"
+    assert_file_contains "$err_file" 'Unset DOCKER_HOST' \
+      "$operation explains how to clear an unintended endpoint"
+    assert_file_not_contains "$err_file" 'synthetic-password' \
+      "$operation keeps endpoint credentials out of the warning"
+    assert_equals "$endpoint" \
+      "$(value_from_log ENV_DOCKER_HOST "$log_file")" \
+      "$operation preserves the selected endpoint"
+    assert_equals 1 "$(grep -c 'DOCKER_HOST is set' "$err_file")" \
+      "$operation warns once"
+  done
+
+  # Docker prefers DOCKER_HOST over DOCKER_CONTEXT, so a context must not
+  # hide the endpoint that Compose actually uses.
+  log_file="$tdir/context.log"
+  err_file="$tdir/context.err"
+  DOCKER_HOST="$endpoint" DOCKER_CONTEXT='selected-context' DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "a Docker context does not hide an inherited endpoint that overrides it"
+
+  # The default socket still switches daemons under another context, and
+  # the context is read without DOCKER_HOST, which Docker would echo back.
+  err_file="$tdir/default-socket.err"
+  DOCKER_HOST='unix:///var/run/docker.sock' MOCK_CONTEXT_FOLLOWS_DOCKER_HOST=1 \
+    MOCK_CONTEXT_HOST='unix:///home/user/.docker/desktop/docker.sock' \
+    DOCKER_GID=1111 run_capsule "$mock_bin" "$tdir/default-socket.log" \
+    --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the default socket warns when another context is in effect"
+
+  # Warn before the workspace approval, which can stop the run.
+  err_file="$tdir/unapproved.err"
+  : >"$tdir/empty-config"
+  if DOCKER_HOST="$endpoint" DOCKER_GID=1111 PATH="$mock_bin:$PATH" \
+    MOCK_LOG="$tdir/unapproved.log" CAPSULE_CONFIG="$tdir/empty-config" \
+    CAPSULE_RUNTIME=docker "$SCRIPT_PATH" true </dev/null 2>"$err_file"; then
+    fail "an unapproved workspace stops the run"
+  fi
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the endpoint warning precedes the workspace approval prompt"
+}
+
+# The opt-outs silence only a deliberate endpoint: a leftover pointing
+# anywhere else, or a switch set to false, still warns.
+test_docker_host_warning_opt_outs_keep_leftovers_visible() {
+  local tdir="$TEST_TMPDIR/docker-host-opt-out"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local endpoint='tcp://other-host:2375'
+  make_mock_bin "$mock_bin"
+
+  CAPSULE_EXPECTED_DOCKER_HOST='unix:///run/user/1000/docker.sock' \
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "an endpoint other than the expected one still warns"
+  assert_file_contains "$err_file" \
+    'set CAPSULE_EXPECTED_DOCKER_HOST to the same value if deliberate' \
+    "the warning names the way to accept a deliberate endpoint"
+
+  CAPSULE_EXPECTED_DOCKER_HOST="${endpoint}/" \
+    DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "the expected endpoint must match DOCKER_HOST exactly"
+
+  CAPSULE_NO_DOCKER_HOST_WARNING=0 DOCKER_HOST="$endpoint" DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true 2>"$err_file"
+  assert_file_contains "$err_file" 'DOCKER_HOST is set' \
+    "a false CAPSULE_NO_DOCKER_HOST_WARNING keeps the warning"
+
+  : >"$log_file"
+  if CAPSULE_NO_DOCKER_HOST_WARNING=maybe DOCKER_HOST="$endpoint" \
+    DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --runtime docker true 2>"$err_file"; then
+    fail "an invalid CAPSULE_NO_DOCKER_HOST_WARNING is rejected"
+  else
+    pass "an invalid CAPSULE_NO_DOCKER_HOST_WARNING is rejected"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_NO_DOCKER_HOST_WARNING must be one of' \
+    "an invalid CAPSULE_NO_DOCKER_HOST_WARNING reports a clear error"
+  assert_file_not_contains "$log_file" 'ARGS=' \
+    "an invalid CAPSULE_NO_DOCKER_HOST_WARNING never reaches Compose"
+
+  : >"$log_file"
+  if CAPSULE_NO_DOCKER_HOST_WARNING=maybe DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --runtime docker true \
+    2>"$err_file"; then
+    fail "an invalid CAPSULE_NO_DOCKER_HOST_WARNING fails without DOCKER_HOST"
+  else
+    pass "an invalid CAPSULE_NO_DOCKER_HOST_WARNING fails without DOCKER_HOST"
+  fi
+  assert_file_contains "$err_file" \
+    'CAPSULE_NO_DOCKER_HOST_WARNING must be one of' \
+    "the switch is checked on every run, like the other switches"
+}
+
+test_docker_host_warning_skips_expected_or_unused_endpoints() {
+  local tdir="$TEST_TMPDIR/docker-host-no-warning"
+  local mock_bin="$tdir/bin"
+  local scenario=""
+  local endpoint=""
+  local scope=""
+  local expected=""
+  local quiet=""
+  local context_host=""
+  local args=()
+  local log_file=""
+  local err_file=""
+  make_mock_bin "$mock_bin"
+
+  for scenario in empty nested private remote podman expected disabled \
+    context; do
+    endpoint='tcp://other-host:2375'
+    scope=""
+    expected=""
+    quiet=""
+    context_host=""
+    args=(--runtime docker)
+    case "$scenario" in
+      empty) endpoint="" ;;
+      nested) endpoint='unix:///var/lib/capsule/docker.sock' ;;
+      private)
+        endpoint="unix://$tdir/podman.sock"
+        scope=local
+        ;;
+      remote) args+=(--remote 'buildbox:/srv/project') ;;
+      podman) args=(--runtime podman) ;;
+      expected) expected="$endpoint" ;;
+      disabled) quiet=1 ;;
+      context)
+        endpoint='unix:///var/run/docker.sock'
+        context_host="$endpoint"
+        ;;
+    esac
+    log_file="$tdir/$scenario.log"
+    err_file="$tdir/$scenario.err"
+    CAPSULE_EXPECTED_DOCKER_HOST="$expected" \
+      CAPSULE_NO_DOCKER_HOST_WARNING="$quiet" \
+      DOCKER_HOST="$endpoint" MOCK_ENGINE_SCOPE="$scope" \
+      MOCK_CONTEXT_HOST="$context_host" MOCK_CONTEXT_FOLLOWS_DOCKER_HOST=1 \
+      MOCK_ENGINE_KIND=podman MOCK_ENGINE_ENDPOINT="$endpoint" \
+      DOCKER_GID=1111 CAPSULE_EXTRA_APPROVALS='ssh://buildbox/srv/project' \
+      run_capsule "$mock_bin" "$log_file" "${args[@]}" true \
+      2>"$err_file"
+
+    assert_file_not_contains "$err_file" 'DOCKER_HOST is set' \
+      "$scenario does not warn about an unused or expected endpoint"
+  done
+}
+
 test_linux_gid_autodetect_from_docker_host() {
   local tdir="$TEST_TMPDIR/linux-detect"
   local mock_bin="$tdir/bin"
@@ -3236,8 +3885,9 @@ test_linux_gid_autodetect_from_docker_host() {
   make_mock_bin "$mock_bin"
   : >"$sock_path"
 
+  # This endpoint warns by design; capture it to keep the suite output clean.
   DOCKER_GID="" DOCKER_HOST="unix://$sock_path" MOCK_STAT_GID=5678 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "5678" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "Linux path auto-detects DOCKER_GID from socket"
@@ -3254,7 +3904,7 @@ test_bad_docker_host_falls_back_to_context_socket() {
 
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" \
     MOCK_CONTEXT_HOST="unix://$sock_path" MOCK_STAT_GID=6789 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "6789" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "capsule ignores unusable DOCKER_HOST and falls back to context"
@@ -3271,7 +3921,7 @@ test_macos_staff_gid_override() {
 
   DOCKER_GID="" DOCKER_HOST="unix://$sock_path" MOCK_UNAME=Darwin \
     MOCK_STAT_GID=20 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
 
   assert_equals "991" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "macOS staff gid auto-detect is remapped to 991"
@@ -3285,15 +3935,45 @@ test_default_gid_when_detection_fails() {
   make_mock_bin "$mock_bin"
 
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" MOCK_STAT_FAIL=1 \
-    run_capsule "$mock_bin" "$log_file" true
+    run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
   assert_equals "999" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "Linux default DOCKER_GID is 999 when detection fails"
 
   : >"$log_file"
   DOCKER_GID="" DOCKER_HOST="unix://$tdir/missing.sock" MOCK_UNAME=Darwin \
-    MOCK_STAT_FAIL=1 run_capsule "$mock_bin" "$log_file" true
+    MOCK_STAT_FAIL=1 run_capsule "$mock_bin" "$log_file" true 2>"$tdir/err"
   assert_equals "991" "$(value_from_log ENV_DOCKER_GID "$log_file")" \
     "macOS default DOCKER_GID is 991 when detection fails"
+}
+
+# Compose reads a backslash before a single quote as an escape, so these
+# values need its double-quoted form instead.
+test_profile_environment_keeps_backslashes_before_quotes() {
+  local tdir="$TEST_TMPDIR/profile-env-backslash"
+  local profile_dir="$tdir/profile"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  mkdir -p "$profile_dir"
+  make_mock_bin "$mock_bin"
+
+  cat >"$profile_dir/capsule.toml" <<'EOF'
+version = 1
+name = "backslash-test"
+
+[env]
+TRAILING_BACKSLASH = 'C:\dir\'
+ESCAPED_QUOTE = "${SOURCE_ESCAPED_QUOTE}"
+EOF
+
+  SOURCE_ESCAPED_QUOTE=$'it\\\'s "q" $x' DOCKER_GID=1111 \
+    run_capsule "$mock_bin" "$log_file" --profile "$profile_dir" true
+
+  assert_file_contains "$log_file" \
+    'PROFILE_ENV_ENTRY=TRAILING_BACKSLASH="C:\\dir\\"' \
+    "Docker environment keeps a trailing backslash"
+  assert_file_contains "$log_file" \
+    $'PROFILE_ENV_ENTRY=ESCAPED_QUOTE="it\\\\\'s \\"q\\" \\$x"' \
+    "Docker environment keeps a backslash before an apostrophe"
 }
 
 test_profile_runtime_settings() {
@@ -4374,9 +5054,9 @@ EOF
     build --custom --profile "$profile_dir"
   assert_file_contains "$first_artifact/.complete" 'reuse-sentinel' \
     "complete generated profile artifacts are reused without rendering"
-  if find "$cache_dir" -type f \
+  if grep -q . < <(find "$cache_dir" -type f \
     \( -name '.Dockerfile.*' -o -name '.compose.yml.*' \
-    -o -name '.complete.*' \) | grep -q .; then
+    -o -name '.complete.*' \)); then
     fail "generated profile cache retains temporary files"
   else
     pass "generated profile cache publishes without temporary leftovers"
@@ -4661,6 +5341,29 @@ EOF
   assert_file_contains "$err_file" \
     'Dockerfile content must not contain FROM' \
     "a forbidden FROM instruction reports a clear error"
+
+  # Past two pipe buffers, a piped writer outlives grep -q's first match.
+  {
+    cat <<'EOF'
+version = 1
+name = "invalid"
+
+[dockerfile]
+content = '''
+FROM alpine:3.20
+EOF
+    awk 'BEGIN { for (i = 0; i < 30000; i++) print "RUN true" }'
+    printf "'''\n"
+  } >"$profile_dir/capsule.toml"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    build --custom --profile "$profile_dir" 2>"$err_file"; then
+    fail "profiles reject FROM in content larger than a pipe buffer"
+  else
+    pass "profiles reject FROM in content larger than a pipe buffer"
+  fi
+  assert_file_contains "$err_file" \
+    'Dockerfile content must not contain FROM' \
+    "large Dockerfile content reports the forbidden FROM"
 }
 
 test_profiles_conflict_with_custom_compose() {
@@ -4702,6 +5405,39 @@ test_profile_option_rejects_empty_selector() {
   assert_file_contains "$err_file" \
     '--profile requires a name or directory path' \
     "empty profile option reports a clear error"
+}
+
+test_publish_and_volume_reject_empty_values() {
+  local tdir="$TEST_TMPDIR/empty-runtime-option"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local flag=""
+  local message=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for flag in --publish --volume -v --publish= --volume=; do
+    message='--volume requires HOST:CONTAINER mount volume spec'
+    if [[ "$flag" == --publish* ]]; then
+      message='--publish requires HOST[:CONTAINER] port parameter'
+    fi
+    set -- "$flag" ''
+    if [[ "$flag" == *= ]]; then
+      set -- "$flag"
+    fi
+    : >"$log_file"
+    if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+      "$@" true 2>"$err_file"; then
+      fail "an empty $flag value is rejected"
+    else
+      pass "an empty $flag value is rejected"
+    fi
+    assert_file_contains "$err_file" "$message" \
+      "an empty $flag value reports a clear error"
+    assert_file_not_contains "$log_file" 'ARGS=' \
+      "an empty $flag value never reaches Compose"
+  done
 }
 
 test_podman_profile_runtime_settings() {
@@ -4838,7 +5574,7 @@ assert_podman_args_contain() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'PODMAN_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'PODMAN_ARGS=' "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
@@ -4851,7 +5587,7 @@ assert_podman_args_lack() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'PODMAN_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'PODMAN_ARGS=' "$log_file"); then
     fail "$msg (unexpected: $needle)"
   else
     pass "$msg"
@@ -4864,7 +5600,7 @@ assert_container_args_contain() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'CONTAINER_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'CONTAINER_ARGS=' "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
@@ -4877,7 +5613,7 @@ assert_container_args_lack() {
   local needle="$2"
   local msg="$3"
 
-  if grep -F 'CONTAINER_ARGS=' "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" < <(grep -F 'CONTAINER_ARGS=' "$log_file"); then
     fail "$msg (unexpected: $needle)"
   else
     pass "$msg"
@@ -5049,14 +5785,14 @@ test_apple_backend_passes_dns_servers() {
   assert_container_args_contain "$CASE_LOG" \
     'build -t casual-capsule:local' \
     "the DNS case builds the image"
-  if grep -F 'CONTAINER_ARGS=build' "$CASE_LOG" |
-    grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9'; then
+  if grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9' \
+    < <(grep -F 'CONTAINER_ARGS=build' "$CASE_LOG"); then
     pass "apple builds use the Mac's resolvers"
   else
     fail "apple builds use the Mac's resolvers"
   fi
-  if grep -F 'CONTAINER_ARGS=run' "$CASE_LOG" |
-    grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9'; then
+  if grep -Fq -- '--dns 192.168.2.5 --dns 192.168.2.9' \
+    < <(grep -F 'CONTAINER_ARGS=run' "$CASE_LOG"); then
     pass "apple runs use the Mac's resolvers"
   else
     fail "apple runs use the Mac's resolvers"
@@ -5125,7 +5861,8 @@ assert_podman_call_contains() {
   local needle="$3"
   local msg="$4"
 
-  if grep -F "PODMAN_ARGS=$prefix" "$log_file" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" \
+    < <(grep -F "PODMAN_ARGS=$prefix" "$log_file"); then
     pass "$msg"
   else
     fail "$msg (missing: $needle)"
@@ -5581,6 +6318,9 @@ case "$*" in
   'system status') exit "${MOCK_CONTAINER_STOPPED:-0}" ;;
   'system property list --format json')
     printf '%s\n' "${MOCK_CONTAINER_PROPERTIES:-$kernel}"
+    for ((i = 0; i < ${MOCK_CONTAINER_PADDING:-0}; i++)); do
+      printf '{"padding":%d}\n' "$i"
+    done
     ;;
 esac
 exit 0
@@ -5598,7 +6338,12 @@ test_doctor_reports_podman_dns_on_macos() {
   cat >"$bin_dir/podman" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  'machine list'*) printf 'true\n' ;;
+  'machine list'*)
+    printf 'true\n'
+    for ((i = 0; i < ${MOCK_MACHINE_PADDING:-0}; i++)); do
+      printf 'false\n'
+    done
+    ;;
   *Rootless*) printf 'true crun\nuid 65537\ngid 65537\n' ;;
   *OCIRuntime.Name*) printf 'crun\n' ;;
 esac
@@ -5606,6 +6351,12 @@ exit 0
 EOF
   chmod +x "$bin_dir/podman"
   printf 'nameserver 192.0.2.53\n' >"$tdir/resolv.conf"
+
+  # Output past two pipe buffers keeps the writer busy after the match.
+  PATH="$bin_dir" CAPSULE_RESOLV_CONF="$tdir/resolv.conf" \
+    MOCK_MACHINE_PADDING=30000 "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" 'PASS  a podman machine is running' \
+    "the doctor finds a running machine in a list larger than a pipe"
 
   PATH="$bin_dir" CAPSULE_RESOLV_CONF="$tdir/resolv.conf" \
     "$DOCTOR_PATH" >"$out_file" 2>&1 || true
@@ -5664,6 +6415,13 @@ test_doctor_reports_apple_backend_on_macos() {
   assert_file_contains "$out_file" \
     'run: container system kernel set --recommended' \
     "the doctor names the fix for a missing Apple container kernel"
+
+  # Output past two pipe buffers keeps the writer busy after the match.
+  PATH="$bin_dir" MOCK_CONTAINER_PADDING=10000 \
+    "$DOCTOR_PATH" >"$out_file" 2>&1 || true
+  assert_file_contains "$out_file" \
+    'PASS  a Linux kernel is configured for container VMs' \
+    "the doctor finds the kernel in a property list larger than a pipe"
 
   rm -f "$bin_dir/container"
   PATH="$bin_dir" "$DOCTOR_PATH" >"$out_file" 2>&1 || true
@@ -5842,6 +6600,240 @@ test_podman_inner_volume_is_per_workspace() {
     pass "the same workspace reuses its inner engine storage"
   else
     fail "the same workspace reuses its inner engine storage"
+  fi
+}
+
+# A second podman Capsule on a volume a running one uses would reset that
+# Capsule's containers, so the launcher refuses it before podman run.
+test_podman_refuses_a_shared_inner_volume() {
+  local holders='capsule-first-1234, capsule-other-5678 already runs on'
+  setup_mock_case podman-shared-inner
+
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS=$'capsule-first-1234\ncapsule-other-5678' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule is refused on an inner volume another one uses"
+  else
+    pass "a Capsule is refused on an inner volume another one uses"
+  fi
+  assert_file_contains "$CASE_LOG" \
+    'PODMAN_PS_ARGS=ps --filter volume=capsule-test-inner ' \
+    "the refusal asks podman which containers use the inner volume"
+  assert_file_contains "$CASE_ERR" "$holders" \
+    "the refusal names every Capsule on the inner volume"
+  assert_file_contains "$CASE_ERR" \
+    'inner engine volume capsule-test-inner, and a second engine' \
+    "the refusal names the inner volume"
+  assert_file_contains "$CASE_ERR" \
+    'use --workspace NAME for a separate store, --runtime docker, or' \
+    "the refusal offers a separate store and the host daemon"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a refused Capsule never starts"
+
+  : >"$CASE_LOG"
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS_EXIT=1 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule that cannot check its inner volume is refused"
+  else
+    pass "a Capsule that cannot check its inner volume is refused"
+  fi
+  assert_file_contains "$CASE_ERR" \
+    'cannot check whether a running Capsule uses capsule-test-inner' \
+    "a failed inner volume check reports a clear error"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a Capsule whose inner volume check failed never starts"
+}
+
+# The lock covers the gap before a starting Capsule shows up in podman ps.
+# It stays with the launcher for the Capsule's life and never reaches the
+# Capsule's podman, whose helpers could otherwise keep it after the launcher.
+# A refused Capsule must not spend minutes on a build it asked for first,
+# while a build alone starts no Capsule and goes ahead.
+test_podman_refuses_a_shared_inner_volume_before_building() {
+  setup_mock_case podman-shared-inner-build
+
+  if CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS='capsule-first-1234' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --build true 2>"$CASE_ERR"; then
+    fail "a Capsule with --build is refused on a used inner volume"
+  else
+    pass "a Capsule with --build is refused on a used inner volume"
+  fi
+  assert_file_contains "$CASE_ERR" 'already runs on inner engine volume' \
+    "the --build refusal names the running Capsule's volume"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "the refusal comes before the image build"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_PS='capsule-first-1234' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" build 2>"$CASE_ERR" || true
+  assert_file_not_contains "$CASE_ERR" 'already runs on inner engine volume' \
+    "capsule build is not refused while a Capsule runs"
+  assert_podman_args_contain "$CASE_LOG" 'build' \
+    "capsule build still builds while a Capsule runs"
+}
+
+test_podman_holds_the_inner_volume_lock() {
+  local lock_file=""
+  setup_mock_case podman-inner-lock
+  lock_file="$CASE_DIR/run/capsule/inner-capsule-test-inner.lock"
+
+  if ! command -v flock >/dev/null 2>&1; then
+    skip "the inner volume lock needs flock(1)"
+    return
+  fi
+
+  XDG_RUNTIME_DIR="$CASE_DIR/run" CAPSULE_RUNTIME=podman \
+    CAPSULE_INNER_VOLUME=capsule-test-inner \
+    MOCK_PODMAN_LOCK_FILE="$lock_file" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true
+
+  assert_file_contains "$CASE_LOG" 'PODMAN_LOCK=held' \
+    "the launcher holds the inner volume lock while its Capsule runs"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_LOCK_FD_INHERITED' \
+    "the Capsule's podman does not inherit the inner volume lock"
+  if flock -n "$lock_file" true 2>/dev/null; then
+    pass "the inner volume lock is released when the launcher exits"
+  else
+    fail "the inner volume lock is released when the launcher exits"
+  fi
+
+  # Stand in for a launcher that has checked but not yet started podman.
+  : >"$CASE_LOG"
+  mkdir -p "${lock_file%/*}"
+  exec 7>"$lock_file"
+  flock -n 7 || fail "the test can take the inner volume lock"
+  if XDG_RUNTIME_DIR="$CASE_DIR/run" CAPSULE_RUNTIME=podman \
+    CAPSULE_INNER_VOLUME=capsule-test-inner \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "a Capsule is refused while another launcher holds the lock"
+  else
+    pass "a Capsule is refused while another launcher holds the lock"
+  fi
+  exec 7>&-
+  assert_file_contains "$CASE_ERR" \
+    'another Capsule already runs on inner engine volume capsule-test-inner' \
+    "a held lock reports the inner volume as in use"
+  assert_podman_args_lack "$CASE_LOG" 'run --rm' \
+    "a Capsule refused by the lock never starts"
+}
+
+# --workspace NAME gives a podman Capsule a separate inner store on the same
+# workspace, so it can run next to another Capsule there.
+test_podman_workspace_option_selects_a_separate_store() {
+  local default_volume=""
+  local named_volume=""
+  setup_mock_case podman-workspace
+  mkdir -p "$CASE_DIR/project"
+
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    run_capsule "$CASE_BIN" "$CASE_DIR/default" true
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true
+  CAPSULE_RUNTIME=podman CAPSULE_WORKDIR="$CASE_DIR/project" \
+    CAPSULE_INNER_VOLUME=custom-inner \
+    run_capsule "$CASE_BIN" "$CASE_DIR/joined" --workspace=dev true
+
+  default_volume="$(grep -o 'capsule-inner-[^ :]*' "$CASE_DIR/default" |
+    head -n1)"
+  named_volume="$(grep -o 'capsule-inner-[^ :]*' "$CASE_LOG" | head -n1)"
+  if [[ -n "$default_volume" ]] &&
+    [[ "$named_volume" == "${default_volume}-dev" ]]; then
+    pass "--workspace NAME keys a separate store on the same workspace"
+  else
+    fail "--workspace NAME keys a separate store on the same workspace"
+  fi
+  assert_podman_args_contain "$CASE_LOG" \
+    "--volume ${named_volume}:/var/lib/capsule/inner" \
+    "--workspace NAME mounts its store as the inner engine volume"
+  assert_file_contains "$CASE_LOG" \
+    "PODMAN_PS_ARGS=ps --filter volume=${named_volume} " \
+    "the in-use check looks at the named store"
+  assert_podman_args_contain "$CASE_DIR/joined" \
+    "--volume ${named_volume}:/var/lib/capsule/inner" \
+    "--workspace=NAME selects the same store over CAPSULE_INNER_VOLUME"
+}
+
+# --workspace only picks a podman store, so a Capsule on another backend
+# says it ignored the option rather than imply a separate store.
+test_workspace_option_warns_off_podman() {
+  local notice='--workspace only selects a podman store; ignoring it on the'
+  setup_mock_case workspace-off-podman
+
+  CAPSULE_RUNTIME=docker DOCKER_GID=1111 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "$notice docker backend" \
+    "a Docker Capsule says it ignores --workspace"
+  assert_file_contains "$CASE_LOG" 'compose' \
+    "the Docker Capsule still runs with --workspace"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=auto MOCK_PODMAN_INFO="false crun" DOCKER_GID=1111 \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "$notice docker backend" \
+    "auto falling back to Docker says it ignores --workspace"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman \
+    run_capsule "$CASE_BIN" "$CASE_LOG" --workspace dev true \
+    2>"$CASE_ERR" || true
+  assert_file_not_contains "$CASE_ERR" "$notice" \
+    "a podman Capsule takes --workspace without a warning"
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "the podman Capsule runs with --workspace"
+}
+
+test_workspace_option_rejects_bad_names() {
+  local tdir="$TEST_TMPDIR/workspace-option"
+  local mock_bin="$tdir/bin"
+  local log_file="$tdir/log"
+  local err_file="$tdir/err"
+  local value=""
+  local form=""
+  mkdir -p "$tdir"
+  make_mock_bin "$mock_bin"
+
+  for value in '' '-dev' '_dev' 'a/b' 'dev.1' 'dev name'; do
+    for form in split joined; do
+      if [[ "$form" == split ]]; then
+        set -- --workspace "$value"
+      else
+        set -- "--workspace=${value}"
+      fi
+      : >"$log_file"
+      if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+        "$@" true 2>"$err_file"; then
+        fail "$form --workspace '${value}' is rejected"
+      else
+        pass "$form --workspace '${value}' is rejected"
+      fi
+      assert_file_contains "$err_file" 'capsule: error: --workspace' \
+        "$form --workspace '${value}' reports a clear error"
+      assert_file_not_contains "$log_file" 'ARGS=' \
+        "$form --workspace '${value}' never reaches an engine"
+    done
+  done
+
+  : >"$log_file"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --workspace 2>"$err_file"; then
+    fail "a --workspace without a NAME is rejected"
+  else
+    pass "a --workspace without a NAME is rejected"
+  fi
+  assert_file_contains "$err_file" '--workspace requires a NAME' \
+    "a --workspace without a NAME reports a clear error"
+
+  : >"$log_file"
+  if DOCKER_GID=1111 run_capsule "$mock_bin" "$log_file" \
+    --workspace dev true 2>"$err_file"; then
+    pass "the Docker backend accepts --workspace and has no store to split"
+  else
+    fail "the Docker backend accepts --workspace and has no store to split"
   fi
 }
 
@@ -6029,6 +7021,123 @@ test_explicit_podman_does_not_fall_back() {
     assert_file_not_contains "$CASE_LOG" 'compose' \
       "explicit $selection selection never exposes host Docker"
   done
+}
+
+# A bus dbus-launch started has no systemd on it, and crun fails there with
+# an sd-bus error that never names the bus, so the launcher probes it first.
+test_podman_refuses_a_session_bus_without_systemd() {
+  local run_dir=""
+  local stale='unix:path=/tmp/dbus-Legacy'
+  local reason='systemd does not answer on the session bus'
+  setup_mock_case podman-session-bus
+  run_dir="$CASE_DIR/run"
+  mkdir -p "$run_dir"
+  : >"$run_dir/bus"
+
+  if CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR"; then
+    fail "explicit podman refuses a session bus without systemd"
+  else
+    pass "explicit podman refuses a session bus without systemd"
+  fi
+  assert_file_contains "$CASE_ERR" \
+    "cannot use podman: ${reason} (DBUS_SESSION_BUS_ADDRESS skips" \
+    "the refusal blames the session bus address"
+  assert_file_contains "$CASE_ERR" \
+    "skips $run_dir/bus; unset it or point it there)" \
+    "the refusal names the bus to use instead"
+  assert_file_contains "$CASE_LOG" \
+    'BUSCTL_CALL=--user call org.freedesktop.systemd1' \
+    "the launcher asks the session bus for systemd"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "a session bus without systemd never reaches podman run"
+  assert_file_not_contains "$CASE_LOG" 'compose' \
+    "explicit podman does not fall back over the session bus"
+
+  : >"$CASE_LOG"
+  if CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" build 2>"$CASE_ERR"; then
+    fail "a podman build refuses a session bus without systemd"
+  else
+    pass "a podman build refuses a session bus without systemd"
+  fi
+  assert_file_contains "$CASE_ERR" "cannot use podman: ${reason}" \
+    "the build refusal names the session bus"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "a session bus without systemd never reaches podman build"
+
+  : >"$CASE_LOG"
+  rm -f "$run_dir/bus"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" \
+    "${reason} (install dbus-user-session" \
+    "without a user bus the refusal names the package"
+
+  : >"$CASE_LOG"
+  : >"$run_dir/bus"
+  CAPSULE_RUNTIME=auto MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="$stale" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_file_contains "$CASE_ERR" "not using podman: ${reason}" \
+    "auto names the session bus when it uses Docker instead"
+  assert_file_contains "$CASE_LOG" 'compose' \
+    "auto runs the Docker backend over a session bus without systemd"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_ARGS=' \
+    "auto never starts podman on a session bus without systemd"
+}
+
+# The probe must not refuse a host podman can run on: systemd answering,
+# podman on cgroupfs, no bus at all (podman then picks cgroupfs itself), and
+# a Mac, whose podman runs in a VM.
+test_podman_session_bus_check_spares_working_hosts() {
+  local run_dir=""
+  setup_mock_case podman-session-bus-ok
+  run_dir="$CASE_DIR/run"
+  mkdir -p "$run_dir" "$CASE_DIR/home/project"
+  : >"$run_dir/bus"
+
+  CAPSULE_RUNTIME=podman XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$run_dir/bus" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman runs when systemd answers on the session bus"
+  assert_file_not_contains "$CASE_LOG" 'PODMAN_CGROUP_QUERY=' \
+    "a working bus skips the cgroup manager query"
+
+  : >"$CASE_LOG"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    MOCK_PODMAN_CGROUP_MANAGER=cgroupfs \
+    DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/dbus-Legacy' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman on cgroupfs runs whatever the session bus is"
+  assert_file_not_contains "$CASE_ERR" 'session bus' \
+    "podman on cgroupfs draws no session bus warning"
+
+  : >"$CASE_LOG"
+  rm -f "$run_dir/bus"
+  CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 XDG_RUNTIME_DIR="$run_dir" \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "podman runs when there is no session bus to probe"
+  assert_file_not_contains "$CASE_LOG" 'BUSCTL_CALL=' \
+    "no session bus means no probe"
+
+  : >"$CASE_LOG"
+  : >"$run_dir/bus"
+  HOME="$CASE_DIR/home" CAPSULE_WORKDIR="$CASE_DIR/home/project" \
+    MOCK_UNAME=Darwin CAPSULE_RUNTIME=podman MOCK_BUSCTL_EXIT=1 \
+    XDG_RUNTIME_DIR="$run_dir" \
+    DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/dbus-Legacy' \
+    run_capsule "$CASE_BIN" "$CASE_LOG" true 2>"$CASE_ERR" || true
+  assert_podman_args_contain "$CASE_LOG" 'run --rm --interactive' \
+    "a Mac runs podman without probing a session bus"
+  assert_file_not_contains "$CASE_LOG" 'BUSCTL_CALL=' \
+    "a Mac never probes the session bus"
 }
 
 test_podman_checks_uid_and_gid_capacity() {
@@ -6366,11 +7475,24 @@ make_router_env() {
   for tool in bash basename cat chmod mkdir rm sleep; do
     ln -sf "$(command -v "$tool")" "$dir/bin/$tool"
   done
+  # macOS has no flock(1); a stand-in that grants every lock keeps the other
+  # router cases running there, and the start race case skips.
+  if command -v flock >/dev/null 2>&1; then
+    ln -sf "$(command -v flock)" "$dir/bin/flock"
+  else
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/bin/flock"
+    chmod +x "$dir/bin/flock"
+  fi
 
   cat >"$dir/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "system" ]] && [[ "${2:-}" == "service" ]]; then
+  printf 'PODMAN_START\n' >>"${ROUTER_LOG:?}"
+  if { : >&9; } 2>/dev/null; then
+    printf 'PODMAN_LOCK_FD_INHERITED\n' >>"$ROUTER_LOG"
+  fi
+  sleep "${MOCK_PODMAN_START_DELAY:-0}"
   for arg in "$@"; do
     case "$arg" in
       unix://*) : >"${arg#unix://}" ;;
@@ -6433,6 +7555,9 @@ for arg in "$@"; do
   esac
 done
 printf 'DOCKERD_ARGS=%s\n' "$*" >>"${ROUTER_LOG:?}"
+if { : >&9; } 2>/dev/null; then
+  printf 'DOCKERD_LOCK_FD_INHERITED\n' >>"$ROUTER_LOG"
+fi
 sleep 5
 EOF
     chmod +x "$dir/bin/dockerd-rootless.sh"
@@ -6499,6 +7624,41 @@ test_router_starts_the_podman_socket_on_first_use() {
   stop_router_env "$dir"
 }
 
+# Two first-use commands at once must share one engine. Each used to remove
+# the socket and start its own, which orphaned the first engine.
+test_router_serializes_first_use_starts() {
+  local dir="$TEST_TMPDIR/router-race"
+  local pid=""
+  local status=0
+
+  if ! command -v flock >/dev/null 2>&1; then
+    skip "flock unavailable; skipping the router start race case"
+    return
+  fi
+  make_router_env "$dir"
+
+  # The slow start keeps the socket missing while the second command looks.
+  MOCK_PODMAN_START_DELAY=2 \
+    run_router "$dir" docker ps >/dev/null 2>"$dir/err1" &
+  pid=$!
+  MOCK_PODMAN_START_DELAY=2 \
+    run_router "$dir" docker ps >/dev/null 2>"$dir/err2" || status=$?
+  wait "$pid" || status=$?
+
+  assert_equals 0 "$status" "both concurrent first-use commands succeed"
+  assert_equals 1 "$(grep -c PODMAN_START "$dir/routed")" \
+    "concurrent first-use commands start one podman service"
+  assert_equals 1 "$(cat "$dir/err1" "$dir/err2" | grep -c 'first use')" \
+    "only the command that starts the engine announces it"
+  assert_equals 2 \
+    "$(grep -c "ROUTED=$dir/state/podman.sock ARGS=ps" "$dir/routed")" \
+    "both concurrent commands reach the shared podman socket"
+  assert_file_not_contains "$dir/routed" 'LOCK_FD_INHERITED' \
+    "the running podman service does not keep the start lock"
+
+  stop_router_env "$dir"
+}
+
 test_router_endpoint_contract() {
   local dir="$TEST_TMPDIR/router-endpoint"
   local argument=""
@@ -6513,7 +7673,8 @@ test_router_endpoint_contract() {
   else
     fail "endpoint inspection leaves the engine stopped"
   fi
-  run_router "$dir" capsule-docker endpoint --start >"$dir/endpoint"
+  run_router "$dir" capsule-docker endpoint --start >"$dir/endpoint" \
+    2>"$dir/endpoint.err"
   assert_file_contains "$dir/endpoint" "$dir/state/podman.sock" \
     "endpoint --start returns the socket it started"
   DOCKER_HOST=ssh://remote-host \
@@ -6524,6 +7685,12 @@ test_router_endpoint_contract() {
     run_router "$dir" capsule-docker endpoint >"$dir/endpoint"
   assert_file_contains "$dir/endpoint" 'ssh://context-host' \
     "endpoint resolves an explicitly selected Docker context"
+  DOCKER_HOST=ssh://remote-host DOCKER_CONTEXT=custom \
+    MOCK_ROUTER_CONTEXT_HOST=ssh://context-host \
+    run_router "$dir" capsule-docker endpoint >"$dir/endpoint"
+  assert_equals "$(printf 'external\texternal\tssh://remote-host')" \
+    "$(cat "$dir/endpoint")" \
+    "endpoint follows Docker in preferring DOCKER_HOST over a context"
   for argument in '' --unknown --start=; do
     if run_router "$dir" capsule-docker endpoint "$argument" \
       >"$dir/out" 2>"$dir/err"; then
@@ -6591,6 +7758,8 @@ test_router_switch_to_dockerd_sticks() {
     "dockerd keeps execution state private to this Capsule"
   assert_file_contains "$dir/routed" "--pidfile=$dir/state/docker.pid" \
     "dockerd keeps its PID file private to this Capsule"
+  assert_file_not_contains "$dir/routed" 'DOCKERD_LOCK_FD_INHERITED' \
+    "the running dockerd does not keep the start lock"
 
   run_router "$dir" docker ps >/dev/null 2>&1 || true
   assert_file_contains "$dir/routed" \
@@ -7368,6 +8537,73 @@ test_router_stop_releases_the_engines() {
   stop_router_env "$dir"
 }
 
+# The entrypoint's last guard against a root id for the Capsule user. The
+# guard runs on its own here, because the root path rewrites /etc/subuid
+# right after it.
+test_entrypoint_refuses_root_ids() {
+  local dir="$TEST_TMPDIR/entrypoint-root-ids"
+  local pair=""
+  local guard_line=""
+  local subuid_line=""
+  mkdir -p "$dir"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    sed -n '/^refuse_root_ids() {/,/^}/p' "$ENTRYPOINT_PATH"
+    cat <<'EOF'
+refuse_root_ids "$@"
+printf 'IDS_ACCEPTED\n'
+EOF
+  } >"$dir/guard"
+
+  for pair in 0:100 1000:0 00:100 0:0; do
+    if bash "$dir/guard" "${pair%%:*}" "${pair#*:}" \
+      >"$dir/out" 2>"$dir/err"; then
+      fail "the entrypoint refuses UID/GID $pair"
+    else
+      pass "the entrypoint refuses UID/GID $pair"
+    fi
+    assert_file_contains "$dir/err" \
+      'refusing UID/GID 0 for the Capsule user' \
+      "the entrypoint names the refused root id for $pair"
+    assert_file_not_contains "$dir/out" 'IDS_ACCEPTED' \
+      "the entrypoint stops before going on with $pair"
+  done
+
+  # useradd and usermod resolve these to 0 too.
+  for pair in +0:100 1000:-0 root:100 1000:root; do
+    if bash "$dir/guard" "${pair%%:*}" "${pair#*:}" \
+      >"$dir/out" 2>"$dir/err"; then
+      fail "the entrypoint refuses UID/GID $pair"
+    else
+      pass "the entrypoint refuses UID/GID $pair"
+    fi
+    assert_file_contains "$dir/err" 'UID/GID must be a decimal number' \
+      "the entrypoint asks for a decimal id instead of $pair"
+    assert_file_not_contains "$dir/out" 'IDS_ACCEPTED' \
+      "the entrypoint stops before going on with $pair"
+  done
+
+  if bash "$dir/guard" 1000 100 >"$dir/out" 2>"$dir/err" &&
+    grep -q 'IDS_ACCEPTED' "$dir/out"; then
+    pass "the entrypoint accepts ordinary ids such as 1000:100"
+  else
+    fail "the entrypoint accepts ordinary ids such as 1000:100"
+  fi
+
+  # The pattern matches the literal call, so its $ signs stay unexpanded.
+  # shellcheck disable=SC2016
+  guard_line="$(grep -n '^refuse_root_ids "\$TARGET_UID" "\$TARGET_GID"$' \
+    "$ENTRYPOINT_PATH" | cut -d: -f1 || true)"
+  subuid_line="$(grep -n '>/etc/subuid$' "$ENTRYPOINT_PATH" |
+    head -n1 | cut -d: -f1 || true)"
+  if [[ -n "$guard_line" && -n "$subuid_line" ]] &&
+    [[ "$guard_line" -lt "$subuid_line" ]]; then
+    pass "the root path checks the ids before changing any account state"
+  else
+    fail "the root path checks the ids before changing any account state"
+  fi
+}
+
 test_entrypoint_non_root_path_execs_the_command() {
   local dir="$TEST_TMPDIR/entrypoint-nonroot"
   mkdir -p "$dir/bin"
@@ -7503,6 +8739,7 @@ main() {
   fi
 
   test_command_layout
+  test_capsule_sh_follows_symlinks
   test_completion_subcommand
   test_completion_quotes_install_path
   test_compose_contract
@@ -7518,15 +8755,19 @@ main() {
   test_no_cache_flag_applies_to_build_only
   test_double_dash_keeps_runtime_flags
   test_publish_and_volume_flags_forward_to_runtime
+  test_publish_and_volume_equals_forms_forward_to_runtime
   test_publish_and_volume_env_forward_to_runtime
   test_flag_environment_equivalents
   test_empty_optional_arrays_use_nounset_safe_expansion
   test_check_all_docker_linters_use_capsule_host_workdir
   test_check_all_ignores_an_unusable_linter
   test_check_all_reports_skip_reasons
+  test_check_all_pins_the_ci_shellcheck_version
   test_suites_share_the_harness
+  test_e2e_assertions_read_their_own_run
   test_doctor_reports_each_backend_and_probes_by_running
   test_doctor_names_a_stale_session_bus
+  test_doctor_skips_systemd_checks_under_cgroupfs
   test_doctor_checks_gid_capacity
   test_github_token_is_optional
   test_ci_runs_nested_capsules_for_each_backend
@@ -7556,6 +8797,7 @@ main() {
   test_remote_flag_builds_and_runs_over_ssh
   test_remote_flag_accepts_host_port_syntax
   test_remote_flag_autodetects_docker_gid_over_ssh
+  test_remote_ssh_lookups_leave_stdin_alone
   test_remote_private_home_uses_remote_user_home
   test_plain_runtime_without_args
   test_custom_compose_runtime_uses_merged_config
@@ -7567,12 +8809,16 @@ main() {
   test_custom_compose_requires_existing_file
   test_custom_compose_requires_readable_file
   test_custom_compose_requires_cli_image
+  test_custom_compose_cli_image_any_indentation
   test_explicit_docker_gid_passthrough
   test_debug_mode_enables_xtrace
   test_debug_mode_redacts_github_token
   test_token_presence_checks_do_not_expand_values
   test_uid_gid_autodetect
   test_uid_gid_fallback_when_id_fails
+  test_uid_gid_detected_zero_uses_defaults
+  test_uid_gid_explicit_zero_is_refused
+  test_uid_gid_must_be_decimal
   test_explicit_uid_gid_passthrough
   test_workdir_precedence
   test_host_workdir_defaults_to_current_workdir
@@ -7580,6 +8826,7 @@ main() {
   test_host_path_map_uses_first_match
   test_host_path_map_uses_mapped_allowlist_entry
   test_nested_capsule_uses_host_workdir
+  test_relative_workdir_is_rejected
   test_nested_docker_uses_private_engine_paths
   test_private_engine_profile_paths
   test_profile_workspace_paths_use_selected_engine
@@ -7587,11 +8834,15 @@ main() {
   test_private_engine_approvals
   test_nested_private_home_uses_host_visible_home_dir
   test_nested_private_home_requires_host_visible_home_dir
+  test_inherited_docker_host_warns_without_changing_endpoint
+  test_docker_host_warning_skips_expected_or_unused_endpoints
+  test_docker_host_warning_opt_outs_keep_leftovers_visible
   test_linux_gid_autodetect_from_docker_host
   test_bad_docker_host_falls_back_to_context_socket
   test_macos_staff_gid_override
   test_default_gid_when_detection_fails
   test_profile_runtime_settings
+  test_profile_environment_keeps_backslashes_before_quotes
   test_profile_honors_compose_project_name
   test_docker_profile_preserves_piped_stdin
   test_docker_runtime_forwards_signals
@@ -7618,12 +8869,19 @@ main() {
   test_profile_rejects_unsupported_toml
   test_profiles_conflict_with_custom_compose
   test_profile_option_rejects_empty_selector
+  test_publish_and_volume_reject_empty_values
   test_podman_backend_runs_container_with_keep_id
   test_podman_preserves_piped_stdin
   test_podman_profile_runtime_settings
   test_podman_profile_image_includes_base_identity
   test_nested_capsule_podman_uses_local_workdir
   test_podman_inner_volume_is_per_workspace
+  test_podman_refuses_a_shared_inner_volume
+  test_podman_refuses_a_shared_inner_volume_before_building
+  test_podman_holds_the_inner_volume_lock
+  test_podman_workspace_option_selects_a_separate_store
+  test_workspace_option_warns_off_podman
+  test_workspace_option_rejects_bad_names
   test_podman_backend_translates_publish_and_volume
   test_podman_backend_mounts_the_token_secret
   test_podman_host_docker_is_opt_in
@@ -7633,6 +8891,8 @@ main() {
   test_podman_backend_requires_built_image
   test_podman_falls_back_when_rootful
   test_explicit_podman_does_not_fall_back
+  test_podman_refuses_a_session_bus_without_systemd
+  test_podman_session_bus_check_spares_working_hosts
   test_podman_checks_uid_and_gid_capacity
   test_podman_falls_back_without_a_subid_range
   test_podman_falls_back_when_engine_unreachable
@@ -7644,6 +8904,7 @@ main() {
   test_runtime_docker_keeps_docker_with_podman_available
   test_runtime_flag_rejects_bad_values
   test_router_starts_the_podman_socket_on_first_use
+  test_router_serializes_first_use_starts
   test_router_reports_engine_status
   test_router_endpoint_contract
   test_router_switch_to_dockerd_sticks
@@ -7659,6 +8920,7 @@ main() {
   test_router_requires_requested_host_socket
   test_router_stop_releases_the_engines
   test_entrypoint_non_root_path_execs_the_command
+  test_entrypoint_refuses_root_ids
   test_entrypoint_inner_storage_ownership
   test_podman_image_contract
   test_entrypoint_non_root_contract

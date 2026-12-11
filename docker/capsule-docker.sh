@@ -29,7 +29,10 @@ readonly PODMAN_LOG="${STATE_DIR}/podman.log"
 readonly DOCKERD_SOCKET="${STATE_DIR}/dockerd.sock"
 readonly DOCKERD_LOG="${STATE_DIR}/dockerd.log"
 readonly DOCKERD_DATA_ROOT="${CAPSULE_INNER_DIR:-/var/lib/capsule/inner}/docker"
+readonly ENGINE_LOCK="${STATE_DIR}/engine.lock"
 readonly START_TIMEOUT=30
+# Long enough to wait out another command's whole engine start.
+readonly LOCK_TIMEOUT=$((START_TIMEOUT + 10))
 
 # Print a message on stderr, where it cannot corrupt command output.
 notice() {
@@ -46,6 +49,22 @@ die() {
 ensure_state_dir() {
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
+}
+
+# Serialize engine starts and stops within this Capsule. Two first-use
+# commands would otherwise each remove the socket and start an engine, and a
+# dockerd whose socket the other removed stays unreachable yet keeps its data
+# root. The kernel drops the lock when its holder dies, so none goes stale.
+lock_engines() {
+  ensure_state_dir
+  exec 9>"$ENGINE_LOCK"
+  flock -w "$LOCK_TIMEOUT" 9 ||
+    die 'timed out waiting for another engine start in this Capsule'
+}
+
+# Release the lock before the router hands over to a long docker command.
+unlock_engines() {
+  exec 9>&-
 }
 
 # Print the engine this Capsule is currently using.
@@ -92,16 +111,24 @@ start_podman_service() {
   if socket_responds "$PODMAN_SOCKET"; then
     return
   fi
+  lock_engines
+  # Another command may have started it while this one waited.
+  if socket_responds "$PODMAN_SOCKET"; then
+    unlock_engines
+    return
+  fi
 
   notice 'starting podman API socket (first use)...'
   rm -f "$PODMAN_SOCKET"
+  # The service outlives this command, so it must not inherit the lock.
   podman system service --time=0 "unix://${PODMAN_SOCKET}" \
-    >"$PODMAN_LOG" 2>&1 &
+    >"$PODMAN_LOG" 2>&1 9>&- &
 
   if ! wait_for_socket "$PODMAN_SOCKET"; then
     notice "podman API socket did not start; see ${PODMAN_LOG}"
     die 'no container engine available'
   fi
+  unlock_engines
 }
 
 # Start the rootless Docker daemon unless it is already answering.
@@ -115,6 +142,11 @@ start_dockerd() {
   if ! command -v dockerd-rootless.sh >/dev/null 2>&1; then
     die 'this image has no dockerd; rebuild with CAPSULE_WITH_DOCKERD=1'
   fi
+  lock_engines
+  if socket_responds "$DOCKERD_SOCKET"; then
+    unlock_engines
+    return
+  fi
 
   notice 'starting docker daemon (first use)...'
   rm -f "$DOCKERD_SOCKET"
@@ -122,17 +154,19 @@ start_dockerd() {
     dockerd-rootless.sh --host="unix://${DOCKERD_SOCKET}" \
     --data-root="$DOCKERD_DATA_ROOT" \
     --exec-root="${STATE_DIR}/docker-exec" --pidfile="${STATE_DIR}/docker.pid" \
-    >"$DOCKERD_LOG" 2>&1 &
+    >"$DOCKERD_LOG" 2>&1 9>&- &
 
   if ! wait_for_socket "$DOCKERD_SOCKET"; then
     notice "docker daemon did not start; see ${DOCKERD_LOG}"
     die 'dockerd unavailable'
   fi
+  unlock_engines
 }
 
 # Resolve routing without starting an engine unless explicitly requested.
 # Output is scope, engine, endpoint, separated by tabs. Configuration flags
-# are forwarded to the real client's context queries.
+# are forwarded to the real client's context queries. Like Docker, a
+# nonempty DOCKER_HOST wins over DOCKER_CONTEXT.
 resolve_endpoint() {
   local start="$1"
   local engine=""
@@ -140,7 +174,7 @@ resolve_endpoint() {
   local endpoint="${DOCKER_HOST:-}"
   shift
 
-  if [[ -n "$context" ]] || [[ -z "$endpoint" ]]; then
+  if [[ -z "$endpoint" ]]; then
     if [[ -z "$context" ]]; then
       context="$("$REAL_DOCKER" "$@" context show)"
     fi
@@ -339,6 +373,8 @@ cmd_status() {
 
 # Stop whatever this Capsule started, leaving the choice in place.
 cmd_stop() {
+  # Wait for a start in progress rather than remove the socket under it.
+  lock_engines
   if socket_responds "$DOCKERD_SOCKET"; then
     pkill -f 'dockerd-rootless' 2>/dev/null || true
   fi
@@ -348,6 +384,7 @@ cmd_stop() {
   fi
 
   rm -f "$PODMAN_SOCKET" "$DOCKERD_SOCKET"
+  unlock_engines
   notice 'engines stopped'
 }
 

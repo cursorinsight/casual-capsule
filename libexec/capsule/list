@@ -65,16 +65,17 @@ parse_args() {
 }
 
 # Name the Docker endpoint selected by its environment or active context.
+# Docker prefers a nonempty DOCKER_HOST over DOCKER_CONTEXT.
 docker_list_target() {
   local endpoint=""
 
-  if [[ -n "${DOCKER_CONTEXT:-}" ]]; then
+  if [[ -n "${DOCKER_HOST:-}" ]]; then
+    endpoint="$DOCKER_HOST"
+  elif [[ -n "${DOCKER_CONTEXT:-}" ]]; then
     if ! endpoint="$(docker context inspect "$DOCKER_CONTEXT" \
       --format '{{(index .Endpoints "docker").Host}}' 2>/dev/null)"; then
       endpoint="context:$DOCKER_CONTEXT"
     fi
-  elif [[ -n "${DOCKER_HOST:-}" ]]; then
-    endpoint="$DOCKER_HOST"
   else
     endpoint="$(docker context inspect \
       --format '{{(index .Endpoints "docker").Host}}' 2>/dev/null || true)"
